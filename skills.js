@@ -1,4 +1,4 @@
-// skills.js — 《矩陣獵魔人》線性代數變形與空間基底對齊系統（修復 Boss 隱形 Bug 完整版）
+// skills.js — 《矩陣獵魔人》線性代數變形與空間基底對齊系統（Boss 技能免疫版）
 
 import {
   isStage2MapActive,
@@ -6,6 +6,7 @@ import {
   applyPlayerMatrixTransform,
   resetPlayerMatrixB
 } from './stage2_map.js';
+import { notifyBossSkillImmune } from './boss_battle.js';
 
 const DEG2RAD = Math.PI / 180;
 const FLATTEN_ROOT_DURATION = 2.5; // 降維型態與定身完全同步持續時間（秒）
@@ -14,8 +15,9 @@ const SKILL_CONFIG = {
   KeyQ: {
     id: 'ROTATION',
     key: 'Q',
+    glyph: '↻',
     name: '空間旋風',
-    mathTag: 'Rotation Ry(90°)',
+    mathTag: 'Rot Ry(90°)',
     symbol: 'M_rot',
     cooldown: 2.5,
     range: 26,
@@ -27,8 +29,9 @@ const SKILL_CONFIG = {
   KeyE: {
     id: 'SHEAR',
     key: 'E',
+    glyph: '❖',
     name: '空間撕裂',
-    mathTag: 'Shear (k=0.75)',
+    mathTag: 'Shear k=0.75',
     symbol: 'M_shear',
     cooldown: 3.0,
     range: 28,
@@ -40,8 +43,9 @@ const SKILL_CONFIG = {
   KeyR: {
     id: 'REFLECTION',
     key: 'R',
+    glyph: '◈',
     name: '鏡像反轉',
-    mathTag: 'Reflection ĵ → -ĵ',
+    mathTag: 'Refl ĵ → -ĵ',
     symbol: 'M_refl',
     cooldown: 5.0,
     range: 26,
@@ -53,8 +57,9 @@ const SKILL_CONFIG = {
   KeyF: {
     id: 'PROJECTION',
     key: 'F',
+    glyph: '⚔',
     name: '降維重擊',
-    mathTag: 'Projection ε=0.03',
+    mathTag: 'Proj ε=0.03',
     symbol: 'M_proj',
     cooldown: 6.0,
     range: 28,
@@ -69,6 +74,7 @@ const SKILL_CONFIG = {
 const STAGE2_SKILL_CONFIG = {
   KeyQ: {
     key: 'Q',
+    glyph: '⤺',
     name: '藍線左傾',
     mathTag: 'Shear(-0.4)',
     cooldown: 0.35,
@@ -77,6 +83,7 @@ const STAGE2_SKILL_CONFIG = {
   },
   KeyE: {
     key: 'E',
+    glyph: '⤻',
     name: '藍線右傾',
     mathTag: 'Shear(+0.4)',
     cooldown: 0.35,
@@ -85,6 +92,7 @@ const STAGE2_SKILL_CONFIG = {
   },
   KeyR: {
     key: 'R',
+    glyph: '⟳',
     name: '藍線旋轉',
     mathTag: 'Rot(+45°)',
     cooldown: 0.45,
@@ -93,6 +101,7 @@ const STAGE2_SKILL_CONFIG = {
   },
   KeyF: {
     key: 'F',
+    glyph: '✦',
     name: '基底對齊',
     mathTag: 'B = A',
     cooldown: 5.0,
@@ -118,7 +127,123 @@ let inspectedTarget = null;
 let lastSkillBarMode = 'STAGE1';
 let stage2HudTimer = 0;
 
-// 供 lolo.js / enemies.js / boss_battle.js 讀取旋轉變形後的實際攻擊朝向
+function injectEldenSkillStyles() {
+  if (document.getElementById('elden-skill-ui-style')) return;
+  const style = document.createElement('style');
+  style.id = 'elden-skill-ui-style';
+  style.textContent = `
+    #matrix-skill-bar {
+      position: fixed;
+      bottom: 24px;
+      left: 26px;
+      display: flex;
+      gap: 10px;
+      pointer-events: none;
+      z-index: 20;
+      user-select: none;
+      font-family: 'Cinzel', 'Noto Serif TC', 'PMingLiU', Georgia, serif;
+    }
+
+    .er-skill-card {
+      position: relative;
+      width: 74px;
+      height: 82px;
+      padding: 8px 4px 6px;
+      background: linear-gradient(180deg, rgba(22, 19, 16, 0.94) 0%, rgba(9, 8, 7, 0.96) 100%);
+      border: 1px solid rgba(212, 175, 55, 0.58);
+      box-shadow:
+        0 0 0 1px rgba(0, 0, 0, 0.95),
+        inset 0 0 12px rgba(0, 0, 0, 0.88),
+        0 6px 16px rgba(0, 0, 0, 0.72);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      transition: border-color 0.2s, box-shadow 0.2s, transform 0.15s;
+    }
+
+    .er-skill-card.is-ready {
+      border-color: rgba(223, 193, 125, 0.85);
+    }
+
+    .er-skill-card.is-stage2 {
+      border-color: rgba(192, 132, 252, 0.78);
+      box-shadow:
+        0 0 0 1px rgba(0, 0, 0, 0.95),
+        inset 0 0 12px rgba(88, 28, 135, 0.35),
+        0 6px 16px rgba(0, 0, 0, 0.72);
+    }
+
+    .er-skill-card.is-cast {
+      border-color: #fde68a;
+      box-shadow: 0 0 16px rgba(223, 193, 125, 0.75), inset 0 0 10px rgba(223, 193, 125, 0.4);
+      transform: translateY(-2px);
+    }
+
+    .er-skill-card.is-cooldown {
+      border-color: rgba(120, 105, 75, 0.35);
+    }
+
+    .er-skill-key-badge {
+      position: absolute;
+      top: -9px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 1px 8px;
+      background: #0c0a09;
+      border: 1px solid rgba(212, 175, 55, 0.65);
+      color: #dfc17d;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      line-height: 1.25;
+      z-index: 3;
+    }
+
+    .er-skill-glyph {
+      font-size: 20px;
+      line-height: 1.1;
+      color: #f3e8d2;
+      text-shadow: 0 0 10px rgba(223, 193, 125, 0.5);
+      margin-top: 2px;
+    }
+
+    .er-skill-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: #e8dec8;
+      margin-top: 3px;
+      white-space: nowrap;
+    }
+
+    .er-skill-tag {
+      font-family: Consolas, Monaco, monospace;
+      font-size: 9.5px;
+      color: #a99672;
+      margin-top: 2px;
+      white-space: nowrap;
+    }
+
+    .er-skill-cd-curtain {
+      position: absolute;
+      inset: 0;
+      background: rgba(5, 4, 4, 0.82);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      font-weight: 700;
+      color: #dfc17d;
+      text-shadow: 0 1px 4px #000;
+      z-index: 2;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+// 供 lolo.js / enemies.js 讀取旋轉變形後的實際攻擊朝向
 export function getDeformedAttackYaw(entity, baseYaw) {
   const offset = entity?.userData?.deformYawOffset || 0;
   return baseYaw + offset;
@@ -195,7 +320,7 @@ function computeDet3(mat4) {
   );
 }
 
-function ensureDeformWrapper(entity, isBoss = false) {
+function ensureDeformWrapper(entity) {
   if (!entity) return null;
 
   let wrapper = entity.userData.deformWrapper;
@@ -211,7 +336,6 @@ function ensureDeformWrapper(entity, isBoss = false) {
     entity.add(wrapper);
 
     entity.userData.deformWrapper = wrapper;
-    entity.userData.isBoss = isBoss;
     entity.userData.currentLinear = new THREE.Matrix4();
     entity.userData.targetLinear = new THREE.Matrix4();
     entity.userData.deformTimer = 0;
@@ -241,7 +365,7 @@ function ensureDeformWrapper(entity, isBoss = false) {
 
     wrapper.traverse((node) => {
       if (node.isMesh) {
-        node.frustumCulled = false; // 避免變形後被鏡頭誤判在畫面外而隱形
+        node.frustumCulled = false;
       }
       if (node.isMesh && node.material) {
         const mats = Array.isArray(node.material) ? node.material : [node.material];
@@ -290,7 +414,7 @@ function getTargetWorldCenterAndRadius(target, outCenter, isBoss = false) {
     return Math.max(_tempSize.x, _tempSize.z) * 0.5;
   }
   outCenter.copy(target.position);
-  return 1.5;
+  return 2.2;
 }
 
 function interruptEnemyAttack(data) {
@@ -373,7 +497,14 @@ function updateVfx(scene, dt) {
   }
 }
 
-export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) {
+function pulseSkillSlot(keyCode) {
+  const ui = skillSlotEls[keyCode];
+  if (!ui) return;
+  ui.slot.classList.add('is-cast');
+  setTimeout(() => ui.slot.classList.remove('is-cast'), 200);
+}
+
+export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster, options = {}) {
   if (isStage2MapActive()) {
     const s2Cfg = STAGE2_SKILL_CONFIG[keyCode];
     if (!s2Cfg) return false;
@@ -388,6 +519,7 @@ export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) 
     }
 
     cooldowns[keyCode] = s2Cfg.cooldown;
+    pulseSkillSlot(keyCode);
     const becameCalibrated = applyPlayerMatrixTransform(opMatrix);
     spawnCalibrationPulseVfx(scene, player, s2Cfg.color, becameCalibrated);
     updateStage2HudDisplay();
@@ -399,6 +531,7 @@ export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) 
   if (cooldowns[keyCode] > 0) return false;
 
   cooldowns[keyCode] = cfg.cooldown;
+  pulseSkillSlot(keyCode);
   spawnSectorVfx(scene, player, yaw, cfg);
 
   _forward.set(-Math.sin(yaw), 0, -Math.cos(yaw)).normalize();
@@ -409,24 +542,15 @@ export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) 
   else if (keyCode === 'KeyR') minionMat = createReflectionMatrix4();
   else if (keyCode === 'KeyF') minionMat = createProjectionMatrix4(0.03);
 
-  let bossMat;
-  if (keyCode === 'KeyQ') bossMat = createRotationMatrix4(Math.PI / 2);
-  else if (keyCode === 'KeyE') bossMat = createShearMatrix4(0.65);
-  else if (keyCode === 'KeyR') bossMat = createReflectionMatrix4();
-  else if (keyCode === 'KeyF') bossMat = createProjectionMatrix4(0.12);
+  let hitMinionCount = 0;
 
-  const candidates = [...minions];
-  if (bossMonster) candidates.push(bossMonster);
-
-  let hitCount = 0;
-
-  candidates.forEach((target) => {
+  // 僅對一般小怪套用線性變形，絕不影響 Boss
+  minions.forEach((target) => {
     if (!target || !target.visible) return;
-    const isBoss = target === bossMonster;
 
-    ensureDeformWrapper(target, isBoss);
+    ensureDeformWrapper(target);
 
-    const targetRadius = getTargetWorldCenterAndRadius(target, _tempCenter, isBoss);
+    const targetRadius = getTargetWorldCenterAndRadius(target, _tempCenter, false);
     _toEnemy.set(
       _tempCenter.x - player.position.x,
       0,
@@ -434,34 +558,28 @@ export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) 
     );
     const dist = _toEnemy.length();
 
-    const effectiveRange = isBoss
-      ? Math.max(cfg.range + 35, 65) + targetRadius
-      : cfg.range + targetRadius;
+    const effectiveRange = cfg.range + targetRadius;
     if (dist > effectiveRange || dist < 0.001) return;
 
     _toEnemy.normalize();
     const dot = _forward.dot(_toEnemy);
-    const effectiveHalfAngle = isBoss ? Math.min(cfg.halfAngleDeg + 25, 110) : cfg.halfAngleDeg;
-    const cosThreshold = Math.cos(effectiveHalfAngle * DEG2RAD);
+    const cosThreshold = Math.cos(cfg.halfAngleDeg * DEG2RAD);
     if (dot < cosThreshold) return;
 
-    hitCount++;
-    const appliedMat = isBoss ? bossMat : minionMat;
+    hitMinionCount++;
 
-    // 防止連續施放 F（降維）把高度重複疊乘成 0 導致隱形
     if (keyCode === 'KeyF' && target.userData.isFlattened) {
       target.userData.deformTimer = FLATTEN_ROOT_DURATION;
       target.userData.rootTimer = FLATTEN_ROOT_DURATION;
     } else if (target.userData.deformTimer > 0) {
-      target.userData.targetLinear.multiplyMatrices(appliedMat, target.userData.targetLinear);
+      target.userData.targetLinear.multiplyMatrices(minionMat, target.userData.targetLinear);
       target.userData.comboChain.unshift(cfg.symbol);
       if (target.userData.comboChain.length > 4) target.userData.comboChain.pop();
     } else {
-      target.userData.targetLinear.copy(appliedMat);
+      target.userData.targetLinear.copy(minionMat);
       target.userData.comboChain = [cfg.symbol];
     }
 
-    // F（降維）的型態持續時間必須與定身完全一致；其餘技能維持 6.0 秒
     if (keyCode === 'KeyF') {
       target.userData.deformTimer = FLATTEN_ROOT_DURATION;
       target.userData.rootTimer = FLATTEN_ROOT_DURATION;
@@ -475,8 +593,7 @@ export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) 
 
     inspectedTarget = target;
 
-    // 技能不造成 HP 傷害，僅保留擊退與線性變換控場
-    if (!isBoss && cfg.knockback > 0) {
+    if (cfg.knockback > 0) {
       target.position.x += _toEnemy.x * cfg.knockback * 0.45;
       target.position.z += _toEnemy.z * cfg.knockback * 0.45;
     }
@@ -485,29 +602,58 @@ export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) 
       if (keyCode === 'KeyQ') {
         target.userData.deformYawOffset =
           ((target.userData.deformYawOffset || 0) + Math.PI / 2) % (Math.PI * 2);
-        if (!isBoss) {
-          interruptEnemyAttack(target.userData);
-          target.userData.staggerTimer = Math.max(target.userData.staggerTimer || 0, 0.65);
-          target.userData.attackCooldown = Math.max(target.userData.attackCooldown || 0, 1.1);
-        }
+        interruptEnemyAttack(target.userData);
+        target.userData.staggerTimer = Math.max(target.userData.staggerTimer || 0, 0.65);
+        target.userData.attackCooldown = Math.max(target.userData.attackCooldown || 0, 1.1);
       } else if (keyCode === 'KeyE') {
         target.userData.slowTimer = Math.max(target.userData.slowTimer || 0, 1.8);
         target.userData.slowMultiplier = Math.min(target.userData.slowMultiplier || 1, 0.65);
       } else if (keyCode === 'KeyR') {
-        if (!isBoss) {
-          interruptEnemyAttack(target.userData);
-        }
+        interruptEnemyAttack(target.userData);
         target.userData.slowTimer = Math.max(target.userData.slowTimer || 0, 4.5);
         target.userData.slowMultiplier = 0.35;
       } else if (keyCode === 'KeyF') {
-        if (!isBoss) {
-          interruptEnemyAttack(target.userData);
-        }
+        interruptEnemyAttack(target.userData);
       }
     }
   });
 
-  if (hitCount === 0) {
+  // 獨立檢測技能扇形是否掃到 Boss：若掃到則完全不受影響並跳出提示詞
+  let hitBossImmune = false;
+  if (bossMonster && bossMonster.visible) {
+    const bossRadius = getTargetWorldCenterAndRadius(bossMonster, _tempCenter, true);
+    _toEnemy.set(
+      _tempCenter.x - player.position.x,
+      0,
+      _tempCenter.z - player.position.z
+    );
+    const distToBoss = _toEnemy.length();
+    const bossCheckRange = cfg.range + bossRadius + 2.0;
+
+    if (distToBoss > 0.001 && distToBoss <= bossCheckRange) {
+      _toEnemy.normalize();
+      const dotBoss = _forward.dot(_toEnemy);
+      const cosThreshold = Math.cos(cfg.halfAngleDeg * DEG2RAD);
+      if (dotBoss >= cosThreshold || distToBoss <= bossRadius + 3.0) {
+        hitBossImmune = true;
+        notifyBossSkillImmune(
+          scene,
+          bossMonster,
+          `${cfg.name} (${cfg.key})`,
+          Boolean(options.skipBossWarning)
+        );
+      }
+    }
+  }
+
+  if (hitBossImmune) {
+    updateMatrixHudDisplay(
+      `【技能免疫】Boss 不受 ${cfg.name} 影響`,
+      new THREE.Matrix4(),
+      ['I'],
+      true
+    );
+  } else if (hitMinionCount === 0) {
     updateMatrixHudDisplay(
       `${cfg.name} (${cfg.mathTag}) — 未命中目標`,
       minionMat,
@@ -519,16 +665,20 @@ export function triggerSkill(keyCode, scene, player, yaw, minions, bossMonster) 
   return true;
 }
 
-export function resetAllMatrices(minions, bossMonster) {
+export function resetAllMatrices(minions) {
+  if (resetCardEl) {
+    resetCardEl.classList.add('is-cast');
+    setTimeout(() => resetCardEl.classList.remove('is-cast'), 200);
+  }
+
   if (isStage2MapActive()) {
     resetPlayerMatrixB();
     updateStage2HudDisplay();
     return;
   }
 
-  const all = [...minions];
-  if (bossMonster) all.push(bossMonster);
-  all.forEach((entity) => {
+  // 僅還原小怪矩陣狀態（Boss 本身免疫技能）
+  minions.forEach((entity) => {
     if (entity && entity.userData) {
       if (entity.userData.deformWrapper) {
         entity.userData.targetLinear.identity();
@@ -577,13 +727,9 @@ export function updateSkills(scene, minions, bossMonster, dt) {
     return;
   }
 
-  minions.forEach((m) => ensureDeformWrapper(m, false));
-  if (bossMonster) ensureDeformWrapper(bossMonster, true);
-
-  const all = [...minions];
-  if (bossMonster) all.push(bossMonster);
-
-  all.forEach((entity) => {
+  // 僅對一般小怪執行矩陣變形插值與地面高度補償
+  minions.forEach((entity) => {
+    ensureDeformWrapper(entity);
     const data = entity.userData;
     const wrapper = data && data.deformWrapper;
     if (!wrapper) return;
@@ -621,7 +767,6 @@ export function updateSkills(scene, minions, bossMonster, dt) {
       curE[i] = Number.isFinite(nextVal) ? nextVal : (i % 5 === 0 ? 1 : 0);
     }
 
-    // 防止倒立（R）或旋轉（Q）插值經過 0 時模型縮成一片消失
     if (Math.abs(curE[5]) < 0.08) {
       curE[5] = curE[5] < 0 ? -0.08 : 0.08;
     }
@@ -629,17 +774,17 @@ export function updateSkills(scene, minions, bossMonster, dt) {
     const compY = computeGroundCompensationY(data.localBounds, data.currentLinear);
     wrapper.matrix.copy(data.currentLinear);
     wrapper.matrix.elements[13] = Number.isFinite(compY) ? compY : 0;
-    wrapper.matrixWorldNeedsUpdate = true; // 強制同步骨架與世界矩陣
+    wrapper.matrixWorldNeedsUpdate = true;
   });
 
   if (inspectedTarget && inspectedTarget.parent && inspectedTarget.userData.deformTimer > 0) {
     const d = inspectedTarget.userData;
-    const name = d.isBoss ? '巨岩 Boss' : `小怪 (${d.subtype})`;
+    const name = `小怪 (${d.subtype})`;
     updateMatrixHudDisplay(
       `鎖定目標：${name} (${d.deformTimer.toFixed(1)}s)`,
       d.targetLinear,
       d.comboChain,
-      d.isBoss
+      false
     );
   }
 
@@ -647,110 +792,80 @@ export function updateSkills(scene, minions, bossMonster, dt) {
 }
 
 export function initSkills() {
+  injectEldenSkillStyles();
+
+  // 左上角矩陣監視銘牌（對齊 280px 寬度並置於波次面板下方，完全不重疊）
   if (!document.getElementById('matrix-hud-panel')) {
     const panel = document.createElement('div');
     panel.id = 'matrix-hud-panel';
     Object.assign(panel.style, {
       position: 'fixed',
-      top: '72px',
-      left: '16px',
-      padding: '12px 14px',
-      background: 'rgba(10, 15, 28, 0.85)',
-      border: '1px solid rgba(56, 189, 248, 0.45)',
-      borderRadius: '10px',
-      color: '#e2e8f0',
+      top: '146px',
+      left: '26px',
+      width: '280px',
+      boxSizing: 'border-box',
+      padding: '10px 12px',
+      background: 'linear-gradient(180deg, rgba(16, 14, 12, 0.90), rgba(8, 7, 6, 0.94))',
+      border: '1px solid rgba(212, 175, 55, 0.52)',
+      borderLeft: '2px solid #dfc17d',
+      boxShadow: '0 0 0 1px rgba(0, 0, 0, 0.95), 0 6px 18px rgba(0, 0, 0, 0.72)',
+      color: '#e8dec8',
       fontFamily: 'Consolas, Monaco, monospace',
-      fontSize: '13px',
-      lineHeight: '1.5',
+      fontSize: '12px',
+      lineHeight: '1.45',
       pointerEvents: 'none',
-      zIndex: '10',
-      minWidth: '265px',
-      boxShadow: '0 4px 20px rgba(0, 0, 0, 0.45)'
+      zIndex: '18'
     });
     document.body.appendChild(panel);
     matrixHudEl = panel;
     updateMatrixHudDisplay('單位矩陣 I (按 Q/E/R/F 施放)', new THREE.Matrix4(), ['I'], false);
   }
 
+  // 左下角艾爾登古銅金技能銘牌列
   if (!document.getElementById('matrix-skill-bar')) {
     const bar = document.createElement('div');
     bar.id = 'matrix-skill-bar';
-    Object.assign(bar.style, {
-      position: 'fixed',
-      bottom: '18px',
-      left: '50%',
-      transform: 'translateX(-50%)',
-      display: 'flex',
-      gap: '10px',
-      pointerEvents: 'none',
-      zIndex: '10'
-    });
 
     Object.entries(SKILL_CONFIG).forEach(([code, cfg]) => {
       const slot = document.createElement('div');
-      Object.assign(slot.style, {
-        position: 'relative',
-        width: '108px',
-        padding: '8px 6px',
-        background: 'rgba(15, 23, 42, 0.88)',
-        border: '1px solid rgba(148, 163, 184, 0.4)',
-        borderRadius: '8px',
-        textAlign: 'center',
-        color: '#f8fafc',
-        fontFamily: 'sans-serif',
-        overflow: 'hidden'
-      });
+      slot.className = 'er-skill-card is-ready';
+
+      const keyBadge = document.createElement('span');
+      keyBadge.className = 'er-skill-key-badge';
+      keyBadge.textContent = cfg.key;
+
+      const glyphEl = document.createElement('div');
+      glyphEl.className = 'er-skill-glyph';
+      glyphEl.textContent = cfg.glyph;
 
       const titleEl = document.createElement('div');
-      Object.assign(titleEl.style, {
-        fontSize: '14px',
-        fontWeight: 'bold',
-        color: '#38bdf8'
-      });
-      titleEl.textContent = `[${cfg.key}] ${cfg.name}`;
+      titleEl.className = 'er-skill-title';
+      titleEl.textContent = cfg.name;
 
       const tagEl = document.createElement('div');
-      Object.assign(tagEl.style, {
-        fontSize: '11px',
-        color: '#94a3b8',
-        marginTop: '2px'
-      });
+      tagEl.className = 'er-skill-tag';
       tagEl.textContent = cfg.mathTag;
 
       const cdOverlay = document.createElement('div');
-      Object.assign(cdOverlay.style, {
-        position: 'absolute',
-        inset: '0',
-        background: 'rgba(2, 6, 23, 0.78)',
-        display: 'none',
-        alignItems: 'center',
-        justifyContent: 'center',
-        fontSize: '18px',
-        fontWeight: 'bold',
-        color: '#38bdf8'
-      });
+      cdOverlay.className = 'er-skill-cd-curtain';
 
+      slot.appendChild(keyBadge);
+      slot.appendChild(glyphEl);
       slot.appendChild(titleEl);
       slot.appendChild(tagEl);
       slot.appendChild(cdOverlay);
       bar.appendChild(slot);
-      skillSlotEls[code] = { slot, titleEl, tagEl, cdOverlay };
+      skillSlotEls[code] = { slot, keyBadge, glyphEl, titleEl, tagEl, cdOverlay };
     });
 
     const resetCard = document.createElement('div');
-    Object.assign(resetCard.style, {
-      padding: '8px 10px',
-      background: 'rgba(15, 23, 42, 0.78)',
-      border: '1px solid rgba(148, 163, 184, 0.3)',
-      borderRadius: '8px',
-      textAlign: 'center',
-      color: '#cbd5e1',
-      fontSize: '12px',
-      display: 'flex',
-      flexDirection: 'column',
-      justifyContent: 'center'
-    });
-    resetCard.innerHTML = `<strong>[T] 重置矩陣</strong><span style="font-size:11px;color:#94a3b8;">還原為 I</span>`;
+    resetCard.className = 'er-skill-card is-ready';
+    resetCard.innerHTML = `
+      <span class="er-skill-key-badge">T</span>
+      <div class="er-skill-glyph">↺</div>
+      <div class="er-skill-title">重置矩陣</div>
+      <div class="er-skill-tag">還原為 I</div>
+    `;
     bar.appendChild(resetCard);
     resetCardEl = resetCard;
 
@@ -767,18 +882,27 @@ function syncSkillBarMode(inStage2) {
   Object.entries(sourceMap).forEach(([code, cfg]) => {
     const ui = skillSlotEls[code];
     if (!ui) return;
-    ui.titleEl.textContent = `[${cfg.key}] ${cfg.name}`;
-    ui.titleEl.style.color = '#38bdf8';
+    ui.glyphEl.textContent = cfg.glyph;
+    ui.titleEl.textContent = cfg.name;
     ui.tagEl.textContent = cfg.mathTag;
-    ui.slot.style.borderColor = inStage2
-      ? 'rgba(56, 189, 248, 0.55)'
-      : 'rgba(148, 163, 184, 0.4)';
+    ui.slot.classList.toggle('is-stage2', inStage2);
   });
 
   if (resetCardEl) {
+    resetCardEl.classList.toggle('is-stage2', inStage2);
     resetCardEl.innerHTML = inStage2
-      ? `<strong>[T] 重置藍線 B</strong><span style="font-size:11px;color:#38bdf8;">藍線歸回正交 I</span>`
-      : `<strong>[T] 重置矩陣</strong><span style="font-size:11px;color:#94a3b8;">還原為 I</span>`;
+      ? `
+        <span class="er-skill-key-badge">T</span>
+        <div class="er-skill-glyph">↺</div>
+        <div class="er-skill-title">重置藍線 B</div>
+        <div class="er-skill-tag">歸回正交 I</div>
+      `
+      : `
+        <span class="er-skill-key-badge">T</span>
+        <div class="er-skill-glyph">↺</div>
+        <div class="er-skill-title">重置矩陣</div>
+        <div class="er-skill-tag">還原為 I</div>
+      `;
   }
 }
 
@@ -796,54 +920,60 @@ function updateStage2HudDisplay() {
   const cal = info.isCalibrated;
 
   matrixHudEl.style.borderColor = cal
-    ? 'rgba(56, 189, 248, 0.85)'
+    ? 'rgba(223, 193, 125, 0.85)'
     : 'rgba(192, 132, 252, 0.65)';
+  matrixHudEl.style.borderLeftColor = cal ? '#dfc17d' : '#c084fc';
 
   const statusHtml = cal
-    ? `<span style="color:#38bdf8;font-weight:bold;">✅ 藍線已與紫線同向 (B = A)！直線破防中</span>`
-    : `<span style="color:#f472b6;font-weight:bold;">⚠️ 藍線未對齊紫線 (B ≠ A)，彈道偏折中</span>`;
+    ? `<span style="color:#dfc17d;font-weight:bold;">✦ 藍線已與紫線同向 (B = A)！直線破防</span>`
+    : `<span style="color:#e879f9;font-weight:bold;">⚠ 藍線未對齊紫線 (B ≠ A)，彈道偏折中</span>`;
 
   matrixHudEl.innerHTML = `
-    <div style="color:#e879f9;font-weight:bold;margin-bottom:4px;">🌌 Stage 2 基底對齊：紫線 A vs 藍線 B</div>
-    <div style="font-size:12px;margin-bottom:6px;">${statusHtml}</div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px;">
-      <div style="background:rgba(0,0,0,0.45);padding:5px 7px;border-radius:6px;border:1px solid rgba(192,132,252,0.35);">
-        <div style="color:#d8b4fe;font-size:11px;">紫線網格 A (Boss)</div>
-        <div style="white-space:pre;font-size:12px;">⎡${fmt(A[0])} ${fmt(A[1])}⎤\n⎣${fmt(A[2])} ${fmt(A[3])}⎦</div>
+    <div style="font-family:'Cinzel','Noto Serif TC',serif;color:#dfc17d;font-weight:600;letter-spacing:0.08em;margin-bottom:4px;">
+      🌌 虛空基底對齊：紫線 A vs 藍線 B
+    </div>
+    <div style="font-size:11px;margin-bottom:6px;">${statusHtml}</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-bottom:6px;">
+      <div style="background:rgba(0,0,0,0.55);padding:5px 6px;border:1px solid rgba(192,132,252,0.35);">
+        <div style="color:#d8b4fe;font-size:10.5px;">紫線 A (Boss)</div>
+        <div style="white-space:pre;font-size:11.5px;">⎡${fmt(A[0])} ${fmt(A[1])}⎤\n⎣${fmt(A[2])} ${fmt(A[3])}⎦</div>
       </div>
-      <div style="background:rgba(0,0,0,0.45);padding:5px 7px;border-radius:6px;border:1px solid rgba(56,189,248,0.35);">
-        <div style="color:#38bdf8;font-size:11px;">藍線箭頭 B (玩家)</div>
-        <div style="white-space:pre;font-size:12px;">⎡${fmt(B[0])} ${fmt(B[1])}⎤\n⎣${fmt(B[2])} ${fmt(B[3])}⎦</div>
+      <div style="background:rgba(0,0,0,0.55);padding:5px 6px;border:1px solid rgba(212,175,55,0.38);">
+        <div style="color:#dfc17d;font-size:10.5px;">藍線 B (玩家)</div>
+        <div style="white-space:pre;font-size:11.5px;">⎡${fmt(B[0])} ${fmt(B[1])}⎤\n⎣${fmt(B[2])} ${fmt(B[3])}⎦</div>
       </div>
     </div>
-    <div style="background:rgba(15,23,42,0.8);padding:6px 8px;border-radius:6px;border:1px solid ${cal ? '#38bdf8' : '#7e22ce'};">
-      <div style="color:${cal ? '#38bdf8' : '#d8b4fe'};font-size:11px;">彈道抵消矩陣 B⁻¹A（目標單位矩陣 I）：</div>
-      <div style="white-space:pre;font-size:13px;">⎡${fmt(net[0])}  ${fmt(net[1])}⎤   det(B⁻¹A) = ${info.det.toFixed(2)}\n⎣${fmt(net[2])}  ${fmt(net[3])}⎦</div>
+    <div style="background:rgba(5,4,4,0.75);padding:5px 7px;border:1px solid ${cal ? 'rgba(223,193,125,0.65)' : 'rgba(126,34,206,0.65)'};">
+      <div style="color:${cal ? '#dfc17d' : '#d8b4fe'};font-size:10.5px;">抵消矩陣 B⁻¹A（目標 I）：</div>
+      <div style="white-space:pre;font-size:12px;">⎡${fmt(net[0])}  ${fmt(net[1])}⎤  det = ${info.det.toFixed(2)}\n⎣${fmt(net[2])}  ${fmt(net[3])}⎦</div>
     </div>
   `;
 }
 
-function updateMatrixHudDisplay(title, mat4, comboChain, isBoss) {
+function updateMatrixHudDisplay(title, mat4, comboChain, isBossImmune) {
   if (!matrixHudEl) return;
-  matrixHudEl.style.borderColor = 'rgba(56, 189, 248, 0.45)';
+  matrixHudEl.style.borderColor = 'rgba(212, 175, 55, 0.52)';
+  matrixHudEl.style.borderLeftColor = '#dfc17d';
   const e = mat4.elements;
   const det = computeDet3(mat4);
   const formula = comboChain.length > 0 ? comboChain.join(' · ') : 'I';
 
   let detMeaning = '體積與定向不變';
-  if (Math.abs(det) < 0.15) detMeaning = '奇異矩陣（3D 降維壓縮）';
+  if (isBossImmune) detMeaning = '首領霸體免疫變形，維持單位矩陣';
+  else if (Math.abs(det) < 0.15) detMeaning = '奇異矩陣（3D 降維壓縮）';
   else if (det < 0) detMeaning = '負行列式（空間定向反轉）';
-  else if (isBoss) detMeaning = 'Boss 矩陣變形生效中';
 
   matrixHudEl.innerHTML = `
-    <div style="color:#38bdf8;font-weight:bold;margin-bottom:4px;">${title}</div>
-    <div style="color:#fbbf24;font-size:12px;margin-bottom:6px;">複合運算：M_total = ${formula}</div>
-    <div style="background:rgba(0,0,0,0.45);padding:6px 8px;border-radius:6px;white-space:pre;">┌ ${fmt(e[0])}  ${fmt(e[4])}  ${fmt(e[8])} ┐
+    <div style="font-family:'Cinzel','Noto Serif TC',serif;color:#dfc17d;font-weight:600;letter-spacing:0.06em;margin-bottom:3px;">
+      ${title}
+    </div>
+    <div style="color:#bfb299;font-size:11px;margin-bottom:5px;">複合運算：M_total = ${formula}</div>
+    <div style="background:rgba(0,0,0,0.55);padding:5px 7px;border:1px solid rgba(212,175,55,0.25);white-space:pre;color:#f3e8d2;">┌ ${fmt(e[0])}  ${fmt(e[4])}  ${fmt(e[8])} ┐
 │ ${fmt(e[1])}  ${fmt(e[5])}  ${fmt(e[9])} │
 └ ${fmt(e[2])}  ${fmt(e[6])}  ${fmt(e[10])} ┘</div>
-    <div style="margin-top:6px;font-size:12px;">
-      det(M) = <span style="color:#4ade80;font-weight:bold;">${det.toFixed(2)}</span>
-      <span style="color:#94a3b8;">(${detMeaning})</span>
+    <div style="margin-top:5px;font-size:11.5px;">
+      det(M) = <span style="color:#dfc17d;font-weight:bold;">${det.toFixed(2)}</span>
+      <span style="color:#a99672;">(${detMeaning})</span>
     </div>
   `;
 }
@@ -856,9 +986,13 @@ function updateSkillBarUi() {
     if (!ui) return;
     const cd = cooldowns[code];
     if (cd > 0) {
+      ui.slot.classList.remove('is-ready');
+      ui.slot.classList.add('is-cooldown');
       ui.cdOverlay.style.display = 'flex';
-      ui.cdOverlay.textContent = cd.toFixed(1) + 's';
+      ui.cdOverlay.textContent = cd >= 1 ? Math.ceil(cd) + 's' : cd.toFixed(1) + 's';
     } else {
+      ui.slot.classList.remove('is-cooldown');
+      ui.slot.classList.add('is-ready');
       ui.cdOverlay.style.display = 'none';
     }
   });
