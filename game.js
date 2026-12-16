@@ -1,4 +1,4 @@
-// game.js — 總指揮官（串接 lolo.js 四波配置表 + 第 5 波 Boss 降臨與自動血月 + 三階段 Boss 戰）
+// game.js — 總指揮官（艾爾登法環風格 HUD + lolo.js 四波配置表 + 第 5 波 Boss 降臨與自動血月）
 
 import { buildGiantRuinsWorld, toggleBloodMoon, updateWorldWeather } from './world.js';
 import { createByronPlayer, startByronRoll, updateByronAnimation } from './player.js';
@@ -8,7 +8,8 @@ import {
   updateLolo,
   getWaveStatus,
   setOnAllWavesCleared,
-  skipToNextLoloWave
+  skipToNextLoloWave,
+  clearAllLoloEntities
 } from './lolo.js';
 import { initBulletLoader, shootBullet, updateBullets } from './weapon.js';
 import { initSkills, triggerSkill, resetAllMatrices, updateSkills } from './skills.js';
@@ -23,8 +24,13 @@ import {
 } from './boss_battle.js';
 import { initAudio, playRollSound, playSkillSound } from './audio.js';
 import { isStage2MapActive, getStage2FloorY, transformBulletDirXZ } from './stage2_map.js';
+import { initTitleScreen, getGameSettings } from './title_screen.js';
 
-// 1. 初始化場景與高效能渲染器（初始即套用陰霾古遺跡霧氣色調）
+// 0. 遊戲啟動狀態與玩家設定
+let isGameStarted = false;
+let mouseSensitivity = 1.0;
+
+// 1. 初始化場景與高效能渲染器
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x2d3746);
 scene.fog = new THREE.FogExp2(0x2d3746, 0.0056);
@@ -59,8 +65,43 @@ dirLight.shadow.camera.near = 20;
 dirLight.shadow.camera.far = 300;
 scene.add(dirLight);
 
-// 3. 左上角波次 HUD（同步讀取 lolo.js 的 1~4 波狀態，第 4 波清場後切入第 5 波 Boss）
+function applyUserSettings(settings = getGameSettings()) {
+  mouseSensitivity = Number(settings.sensitivity) || 1.0;
+  window.__MATRIX_MASTER_VOLUME__ = Math.max(0, Math.min(1, (settings.volume ?? 80) / 100));
+
+  if (typeof settings.fov === 'number') {
+    camera.fov = settings.fov;
+    camera.updateProjectionMatrix();
+  }
+
+  if (settings.quality === 'low') {
+    renderer.setPixelRatio(0.85);
+    renderer.shadowMap.enabled = false;
+    dirLight.castShadow = false;
+  } else if (settings.quality === 'medium') {
+    renderer.setPixelRatio(1.0);
+    renderer.shadowMap.enabled = true;
+    dirLight.castShadow = true;
+  } else {
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    renderer.shadowMap.enabled = true;
+    dirLight.castShadow = true;
+  }
+
+  const showHud = settings.showHud !== false;
+  const hudEl = document.getElementById('hud');
+  if (hudEl) {
+    hudEl.style.display = showHud ? '' : 'none';
+  }
+  const playerHpBox = document.getElementById('player-hp-box');
+  if (playerHpBox) {
+    playerHpBox.style.display = isGameStarted && showHud ? 'block' : 'none';
+  }
+}
+
+// 3. 左上角艾爾登古銅金波次銘文（位於玩家血條正下方）
 const BOSS_WAVE = 5;
+const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V'];
 let currentWave = 1;
 let waveSystemReady = false;
 let isBloodMoonActive = false;
@@ -76,28 +117,29 @@ function initWaveUi() {
   panel.id = 'wave-hud-panel';
   Object.assign(panel.style, {
     position: 'fixed',
-    top: '16px',
-    left: '20px',
-    width: '240px',
-    padding: '10px 14px',
-    background: 'rgba(15, 23, 42, 0.88)',
-    border: '1px solid rgba(56, 189, 248, 0.6)',
-    borderRadius: '10px',
-    color: '#f8fafc',
-    fontFamily: 'sans-serif',
-    zIndex: '12',
+    top: '68px',
+    left: '26px',
+    width: '280px',
+    padding: '8px 10px',
+    background: 'linear-gradient(90deg, rgba(10, 9, 8, 0.82) 0%, rgba(10, 9, 8, 0.35) 100%)',
+    borderLeft: '2px solid rgba(223, 193, 125, 0.72)',
+    borderTop: '1px solid rgba(212, 175, 55, 0.25)',
+    borderBottom: '1px solid rgba(212, 175, 55, 0.25)',
+    color: '#e8dec8',
+    fontFamily: "'Cinzel', 'Noto Serif TC', 'PMingLiU', Georgia, serif",
+    zIndex: '19',
     pointerEvents: 'none',
-    boxShadow: '0 4px 16px rgba(0, 0, 0, 0.45)'
+    display: 'none'
   });
   panel.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-      <span id="wave-hud-title" style="font-weight:bold;font-size:14px;color:#38bdf8;">WAVE 1 / ${BOSS_WAVE}</span>
-      <span style="font-size:11px;color:#94a3b8;">[N] 跳波</span>
+      <span id="wave-hud-title" style="font-weight:600;font-size:12px;letter-spacing:0.18em;color:#dfc17d;">試煉第 I 波</span>
+      <span style="font-size:11px;letter-spacing:0.08em;color:#a99672;">[N] 跳波</span>
     </div>
-    <div style="width:100%;height:7px;background:#1e293b;border-radius:4px;overflow:hidden;margin-bottom:6px;">
-      <div id="wave-progress-fill" style="width:100%;height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8);transition:width 0.2s;"></div>
+    <div style="width:100%;height:3px;background:rgba(255,255,255,0.08);margin-bottom:6px;overflow:hidden;">
+      <div id="wave-progress-fill" style="width:100%;height:100%;background:linear-gradient(90deg,#9c824a,#dfc17d);transition:width 0.25s;"></div>
     </div>
-    <div id="wave-hud-sub" style="font-size:12px;color:#cbd5e1;">等待地圖載入...</div>
+    <div id="wave-hud-sub" style="font-size:11px;letter-spacing:0.1em;color:#bfb299;">等待遺跡喚醒...</div>
   `;
   document.body.appendChild(panel);
   wavePanelEl = panel;
@@ -106,14 +148,30 @@ function initWaveUi() {
   waveSubEl = document.getElementById('wave-hud-sub');
 }
 
+function clearAllRemainingMinions() {
+  clearAllLoloEntities(scene, minions);
+
+  for (let i = minions.length - 1; i >= 0; i--) {
+    const m = minions[i];
+    if (!m) continue;
+    if (m.userData) {
+      m.userData.hp = 0;
+      m.userData.isDead = true;
+    }
+    if (m.parent) m.parent.remove(m);
+  }
+  minions.length = 0;
+}
+
 function enterWave5Boss() {
   if (currentWave >= BOSS_WAVE) return;
   currentWave = BOSS_WAVE;
   scene.userData.wave = BOSS_WAVE;
   setCurrentWave(BOSS_WAVE);
+
+  clearAllRemainingMinions();
   spawnWave5Boss();
 
-  // 第五波自動開啟血月（若尚未開啟則自動切換）
   if (!isBloodMoonActive) {
     isBloodMoonActive = toggleBloodMoon();
   }
@@ -131,45 +189,68 @@ function updateWaveHud() {
 
   if (currentWave >= BOSS_WAVE) {
     const bossBattle = getBossBattleState();
-    wavePanelEl.style.borderColor = 'rgba(239, 68, 68, 0.8)';
+    wavePanelEl.style.borderLeftColor = '#dc2626';
     waveTitleEl.style.color = '#f87171';
-    waveTitleEl.textContent = `WAVE ${BOSS_WAVE} / ${BOSS_WAVE}【首領戰】`;
-    waveProgressFillEl.style.background = 'linear-gradient(90deg, #991b1b, #ef4444)';
+    waveTitleEl.textContent = `終焉試煉・血月霸主`;
+    waveProgressFillEl.style.background = 'linear-gradient(90deg, #7f1d1d, #dc2626)';
     waveProgressFillEl.style.width = `${Math.max(0, (bossBattle.hp / bossBattle.maxHp) * 100)}%`;
     waveSubEl.textContent = bossBattle.isDead
-      ? '🏆 第 5 波首領已擊破！'
-      : '血月降臨・矩陣巨岩領主來襲（按 B 可傳送至面前）';
+      ? 'DEMIGOD FELLED・首領已討伐'
+      : '血月降臨・矩陣巨岩領主（按 B 傳送至面前）';
     return;
   }
 
   const displayWave = Math.max(1, status.currentWave || currentWave);
+  const roman = ROMAN_NUMERALS[displayWave - 1] || displayWave;
   currentWave = displayWave;
   scene.userData.wave = currentWave;
   setCurrentWave(currentWave);
 
   const aliveMinions = minions.filter((m) => m?.userData && !m.userData.isDead && m.userData.hp > 0).length;
 
-  wavePanelEl.style.borderColor = 'rgba(56, 189, 248, 0.6)';
-  waveTitleEl.style.color = '#38bdf8';
-  waveTitleEl.textContent = `WAVE ${displayWave} / ${BOSS_WAVE}`;
-  waveProgressFillEl.style.background = 'linear-gradient(90deg, #0284c7, #38bdf8)';
+  wavePanelEl.style.borderLeftColor = 'rgba(223, 193, 125, 0.72)';
+  waveTitleEl.style.color = '#dfc17d';
+  waveTitleEl.textContent = `試煉第 ${roman} 波 / V`;
+  waveProgressFillEl.style.background = 'linear-gradient(90deg, #9c824a, #dfc17d)';
 
   if (status.isAllWavesCleared) {
     waveProgressFillEl.style.width = '100%';
-    waveSubEl.innerHTML = `<span style="color:#facc15;">四波清場！</span> 首領即將降臨...`;
+    waveSubEl.innerHTML = `<span style="color:#dfc17d;">四波試煉已平息</span>・霸主即將降臨`;
   } else if (status.isWaitingNextWave) {
     waveProgressFillEl.style.width = '100%';
-    waveSubEl.innerHTML = `<span style="color:#4ade80;">第 ${displayWave} 波清空！</span> 即將進入第 ${displayWave + 1} 波`;
+    waveSubEl.innerHTML = `<span style="color:#e8dec8;">第 ${roman} 波淨空</span>・下一波災厄將至`;
   } else {
     waveProgressFillEl.style.width = `${Math.min(100, Math.max(8, aliveMinions * 14))}%`;
     waveSubEl.textContent =
       displayWave === 4
-        ? `剩餘敵人：${aliveMinions}（清場後第 5 波 Boss 降臨）`
-        : `剩餘敵人：${aliveMinions}（第 5 波首領登場）`;
+        ? `殘存魔物：${aliveMinions}（清場後深淵霸主降臨）`
+        : `殘存魔物：${aliveMinions}（第 V 波首領登場）`;
   }
 }
 
 initWaveUi();
+applyUserSettings();
+
+// 啟動開場標題與載入畫面，完成後顯示艾爾登 UI
+initTitleScreen({
+  onReady(settings) {
+    isGameStarted = true;
+    applyUserSettings(settings);
+
+    const showHud = settings.showHud !== false;
+    if (wavePanelEl) wavePanelEl.style.display = showHud ? 'block' : 'none';
+    const playerHpBox = document.getElementById('player-hp-box');
+    if (playerHpBox) playerHpBox.style.display = showHud ? 'block' : 'none';
+    const crosshairEl = document.getElementById('crosshair');
+    if (crosshairEl) crosshairEl.style.display = '';
+
+    try {
+      renderer.domElement.requestPointerLock?.();
+    } catch {
+      // 點擊畫面時自動鎖定游標
+    }
+  }
+});
 
 // 4. 呼叫各模組初始化
 const obstacles = [];
@@ -185,11 +266,16 @@ initSkills();
 initBossBattle();
 initAudio();
 
-// 綁定第四波清場後自動進入第五波 Boss
+// 標題畫面期間先隱藏玩家血條，進入遊戲後再顯示
+const initialHpBox = document.getElementById('player-hp-box');
+if (initialHpBox && !isGameStarted) {
+  initialHpBox.style.display = 'none';
+}
+
 setOnAllWavesCleared(enterWave5Boss);
 window.addEventListener('lolo:bossReady', enterWave5Boss);
 
-const bossMonster = buildGiantRuinsWorld(
+buildGiantRuinsWorld(
   scene,
   gltfLoader,
   obstacles,
@@ -204,7 +290,6 @@ const bossMonster = buildGiantRuinsWorld(
   }
 );
 
-// 保底啟動：若地圖未觸發回呼，1.5 秒後允許波次系統啟動
 setTimeout(() => {
   if (!waveSystemReady) {
     waveSystemReady = true;
@@ -234,6 +319,7 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
 const _rayOrigin = new THREE.Vector3();
 
 window.addEventListener('keydown', (e) => {
+  if (!isGameStarted) return;
   keys[e.code] = true;
 
   if (e.code === 'Space' && dashCooldown <= 0) {
@@ -262,14 +348,12 @@ window.addEventListener('keydown', (e) => {
     isBloodMoonActive = toggleBloodMoon();
   }
 
-  // 按 N 跳到下一波（1 → 2 → 3 → 4 → 第 5 波 Boss + 血月）
   if (e.code === 'KeyN' && !e.repeat && currentWave < BOSS_WAVE) {
     waveSystemReady = true;
     skipToNextLoloWave(scene, caveSpawners, minions, enterWave5Boss);
     updateWaveHud();
   }
 
-  // 按 B / P / K 直接測試 Boss 時，同步推進到第 5 波並開啟血月
   if ((e.code === 'KeyB' || e.code === 'KeyP' || e.code === 'KeyK') && currentWave < BOSS_WAVE) {
     waveSystemReady = true;
     enterWave5Boss();
@@ -278,20 +362,23 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyQ' || e.code === 'KeyE' || e.code === 'KeyR' || e.code === 'KeyF') {
     if (isBossStage3Locked()) return;
 
-    triggerSkill(e.code, scene, player, yaw, minions, bossMonster);
+    const activeBoss = getBossModel();
+    triggerSkill(e.code, scene, player, yaw, minions, activeBoss);
     playSkillSound(e.code);
     applySkillToBossCrystals(scene, player, yaw);
   }
 
   if (e.code === 'KeyT') {
     if (isBossStage3Locked()) return;
-    resetAllMatrices(minions, bossMonster);
+    resetAllMatrices(minions, getBossModel());
     playSkillSound('KeyT');
   }
 });
 window.addEventListener('keyup', (e) => (keys[e.code] = false));
 
 renderer.domElement.addEventListener('click', () => {
+  if (!isGameStarted) return;
+
   if (document.pointerLockElement !== renderer.domElement) {
     renderer.domElement.requestPointerLock();
   } else {
@@ -312,9 +399,10 @@ renderer.domElement.addEventListener('click', () => {
 });
 
 window.addEventListener('mousemove', (e) => {
+  if (!isGameStarted) return;
   if (document.pointerLockElement === renderer.domElement) {
-    yaw -= e.movementX * 0.0025;
-    pitch = Math.max(0.05, Math.min(1.1, pitch + e.movementY * 0.002));
+    yaw -= e.movementX * 0.0025 * mouseSensitivity;
+    pitch = Math.max(0.05, Math.min(1.1, pitch + e.movementY * 0.002 * mouseSensitivity));
   }
 });
 
@@ -367,6 +455,19 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const elapsed = clock.getElapsedTime();
 
+  if (!isGameStarted) {
+    const idleAngle = elapsed * 0.08;
+    const idleDist = 14;
+    camera.position.set(
+      player.position.x + Math.sin(idleAngle) * idleDist,
+      player.position.y + 5.5,
+      player.position.z + Math.cos(idleAngle) * idleDist
+    );
+    camera.lookAt(player.position.x, player.position.y + 1.8, player.position.z);
+    renderer.render(scene, camera);
+    return;
+  }
+
   frameCount++;
   fpsTimer += dt;
   if (fpsTimer >= 0.5) {
@@ -396,14 +497,16 @@ function animate() {
 
   updateByronAnimation(player, byronRig, isMoving, dt, elapsed);
   updateBullets(scene, minions, activeBoss, player, isRollInvincible, dt);
-  updateEnemies(scene, player, minions, bossMonster, caveSpawners, dt, elapsed, currentWave);
+  updateEnemies(scene, player, minions, activeBoss, caveSpawners, dt, elapsed, currentWave);
 
   if (waveSystemReady && !isStage2MapActive()) {
-    updateLolo(scene, player, minions, caveSpawners, dt, elapsed, enterWave5Boss);
+    if (currentWave < BOSS_WAVE) {
+      updateLolo(scene, player, minions, caveSpawners, dt, elapsed, enterWave5Boss);
+    }
     updateWaveHud();
   }
 
-  updateSkills(scene, minions, bossMonster, dt);
+  updateSkills(scene, minions, activeBoss, dt);
   updateWorldWeather(scene, player, hemiLight, dirLight, dt, elapsed);
 
   updateBossBattle(scene, player, activeBoss, dt, elapsed, isRollInvincible, obstacles, arenaCenterPos, aimDirXZ);
