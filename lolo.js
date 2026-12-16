@@ -4,6 +4,7 @@
 // 普攻單發嚴格鎖定 10 傷害；控制技能僅套用 skills.js 傳入的原始數值
 
 import { damagePlayerFromProjectile } from './boss_battle.js';
+import { playHitSound } from './audio.js';
 
 const MONSTER_SCALE = 1.5;
 const GRASS_EDGE_Z = 135;
@@ -30,8 +31,6 @@ const ENEMY_DAMAGE = {
 };
 
 // 四波怪物配置表
-// leftSlime: 左側史萊姆點 / rightSlime: 右側史萊姆點
-// cave123: 一二三出生點 / cave4: 四出生點
 const WAVE_CONFIGS = [
   {
     wave: 1,
@@ -91,7 +90,7 @@ const FALLBACK_SPAWNS = [
   new THREE.Vector3(-18, 0, -18),
   new THREE.Vector3(0, 0, -28),
   new THREE.Vector3(18, 0, -18),
-  new THREE.Vector3(0, 0, -38) // 第四出生點預設座標（若 caveSpawners[3] 未傳入時使用）
+  new THREE.Vector3(0, 0, -38)
 ];
 
 let slimeSideSpawns = [
@@ -333,6 +332,73 @@ export function resetLoloWaves() {
   hideEldenWaveBanner();
 }
 
+/**
+ * 進入第 5 波 Boss 戰時呼叫：徹底清除所有 Lolo 小怪、投射物、警告圈與殘留特效
+ */
+export function clearAllLoloEntities(scene, minions) {
+  if (Array.isArray(minions)) {
+    for (let i = minions.length - 1; i >= 0; i--) {
+      const m = minions[i];
+      if (!m || (m.userData && m.userData.type === 'lolo')) {
+        removeLolo(scene, minions, i);
+      }
+    }
+  }
+
+  for (let i = enemyProjectiles.length - 1; i >= 0; i--) {
+    if (scene && enemyProjectiles[i]) scene.remove(enemyProjectiles[i]);
+  }
+  enemyProjectiles.length = 0;
+
+  for (let i = magmaWaveList.length - 1; i >= 0; i--) {
+    const w = magmaWaveList[i];
+    if (scene && w.group) scene.remove(w.group);
+    w.baseMat?.dispose();
+    w.glowMat?.dispose();
+  }
+  magmaWaveList.length = 0;
+
+  for (let i = summonVfxList.length - 1; i >= 0; i--) {
+    const v = summonVfxList[i];
+    if (scene && v.mesh) scene.remove(v.mesh);
+    v.geo?.dispose();
+    v.mat?.dispose();
+  }
+  summonVfxList.length = 0;
+
+  for (let i = blinkVfxList.length - 1; i >= 0; i--) {
+    const v = blinkVfxList[i];
+    if (scene && v.group) scene.remove(v.group);
+    v.sigilGeo?.dispose();
+    v.sigilMat?.dispose();
+    v.pillarGeo?.dispose();
+    v.pillarMat?.dispose();
+  }
+  blinkVfxList.length = 0;
+
+  for (let i = shockwaveVfxList.length - 1; i >= 0; i--) {
+    const v = shockwaveVfxList[i];
+    if (scene && v.mesh) scene.remove(v.mesh);
+    v.geo?.dispose();
+    v.mat?.dispose();
+  }
+  shockwaveVfxList.length = 0;
+
+  for (let i = bulletHitVfxList.length - 1; i >= 0; i--) {
+    const v = bulletHitVfxList[i];
+    if (scene && v.mesh) scene.remove(v.mesh);
+    v.mat?.dispose();
+  }
+  bulletHitVfxList.length = 0;
+
+  trackedBulletMap.clear();
+  waveState.isWaitingNextWave = false;
+  waveState.betweenWaveTimer = 0;
+  waveState.isAllWavesCleared = true;
+  waveState.isBossReady = true;
+  waveState.bossTriggered = true;
+}
+
 export function skipToNextLoloWave(scene, caveSpawners, minions, onAllWavesCleared = null) {
   for (let i = minions.length - 1; i >= 0; i--) {
     const m = minions[i];
@@ -349,9 +415,7 @@ export function skipToNextLoloWave(scene, caveSpawners, minions, onAllWavesClear
     waveState.currentWave += 1;
     spawnWave(nextIdx, scene, caveSpawners, minions);
   } else {
-    waveState.isAllWavesCleared = true;
-    waveState.bossTriggered = true;
-    waveState.isBossReady = true;
+    clearAllLoloEntities(scene, minions);
     showEldenWaveBanner('深淵霸主・降臨', 'BOSS ENCOUNTER', WAVE_BANNER_HOLD_SECONDS);
     const notifyFn = typeof onAllWavesCleared === 'function'
       ? onAllWavesCleared
@@ -566,7 +630,6 @@ function spawnWave(waveIndex, scene, caveSpawners, minions) {
   const cfg = WAVE_CONFIGS[waveIndex];
   if (!cfg) return;
 
-  // 顯示艾爾登風格 2 秒波次字幕
   showEldenWaveBanner(cfg.bannerTitle, cfg.bannerSub, WAVE_BANNER_HOLD_SECONDS);
 
   const leftSlimePoint = slimeSideSpawns[0];
@@ -599,7 +662,7 @@ function spawnWave(waveIndex, scene, caveSpawners, minions) {
     spawnLolo(scene, caveSpawners, minions, 'slime', pos);
   }
 
-  // 3. 一二三出生點（依序輪流分配到 1、2、3 號出生點）
+  // 3. 一二三出生點
   let cave123Cursor = 0;
   for (const entry of cfg.cave123) {
     for (let i = 0; i < entry.count; i++) {
@@ -614,7 +677,7 @@ function spawnWave(waveIndex, scene, caveSpawners, minions) {
     }
   }
 
-  // 4. 第四出生點（菁英怪）
+  // 4. 第四出生點（菁英怪 -> spawn4）
   for (let idx = 0; idx < cfg.cave4.length; idx++) {
     const entry = cfg.cave4[idx];
     for (let i = 0; i < entry.count; i++) {
@@ -658,9 +721,9 @@ export function initLoloSpawns(playerSpawnPos, caveSpawners, minions) {
 // ==========================================
 const hitSparkGeo = new THREE.SphereGeometry(0.38, 8, 8);
 
-function spawnBulletHitVfx(scene, pos) {
+function spawnBulletHitVfx(scene, pos, colorHex = 0x38bdf8) {
   const mat = new THREE.MeshBasicMaterial({
-    color: 0x38bdf8,
+    color: colorHex,
     transparent: true,
     opacity: 0.95,
     blending: THREE.AdditiveBlending,
@@ -756,7 +819,7 @@ function testBulletSegmentAgainstMinions(scene, obj, x0, y0, z0, x1, y1, z1, min
   for (let j = 0; j < minions.length; j++) {
     const m = minions[j];
     const mData = m && m.userData;
-    if (!m || !m.visible || !mData || mData.isDead || mData.hp <= 0) continue;
+    if (!m || !m.visible || !mData || mData.type !== 'lolo' || mData.isDead || mData.hp <= 0) continue;
 
     const scaleFactor = m.scale ? m.scale.x : 1.5;
     const yMin = m.position.y - 0.8;
@@ -782,12 +845,35 @@ function testBulletSegmentAgainstMinions(scene, obj, x0, y0, z0, x1, y1, z1, min
   const mData = hitTarget.userData;
   if ((mData.bulletHitLockTimer || 0) <= 0) {
     mData.takeDamage(PLAYER_BULLET_DAMAGE, false);
+
+    // 1. 擊退位移（一般怪 0.8 碼、菁英怪 0.25 碼，定身狀態下不位移）
+    const ud = obj.userData || {};
+    let dirX = x1 - x0;
+    let dirZ = z1 - z0;
+    let dirLen = Math.hypot(dirX, dirZ);
+    if (dirLen <= 1e-5 && typeof ud.vx === 'number' && typeof ud.vz === 'number') {
+      dirX = ud.vx;
+      dirZ = ud.vz;
+      dirLen = Math.hypot(dirX, dirZ);
+    }
+    if (dirLen > 1e-5 && (mData.rootTimer || 0) <= 0) {
+      const isElite = mData.subtype === 'berserk_goblin' || mData.subtype === 'necromancer';
+      const knockbackDist = isElite ? 0.25 : 0.8;
+      hitTarget.position.x += (dirX / dirLen) * knockbackDist;
+      hitTarget.position.z += (dirZ / dirLen) * knockbackDist;
+    }
+
+    // 2. 播放普攻命中音效
+    playHitSound(false);
+
+    // 3. 命中火花特效（同步 Stage 2 校準狀態色碼）
+    const sparkColor = ud.isCalibrated ? 0x38bdf8 : 0x34d399;
     _hitImpactPos.set(
       x1,
       Math.max(hitTarget.position.y + 1.4, Math.min(y1, hitTarget.position.y + 3.2)),
       z1
     );
-    spawnBulletHitVfx(scene, _hitImpactPos);
+    spawnBulletHitVfx(scene, _hitImpactPos, sparkColor);
   }
   return true;
 }
@@ -3003,11 +3089,15 @@ export function spawnLolo(scene, caveSpawners, minions, forceSubtype = null, ove
 
 function removeLolo(scene, minions, index) {
   const m = minions[index];
+  if (!m) {
+    minions.splice(index, 1);
+    return;
+  }
   if (m.userData && m.userData.parts && m.userData.parts.leapTargetVfx) {
     const vfx = m.userData.parts.leapTargetVfx;
-    if (vfx.parent) scene.remove(vfx);
+    if (vfx.parent && scene) scene.remove(vfx);
   }
-  if (m.parent) scene.remove(m);
+  if (m.parent) m.parent.remove(m);
   if (m.userData && m.userData.materials) {
     m.userData.materials.forEach((mat) => mat.dispose());
   }
@@ -3234,7 +3324,7 @@ export function updateLolo(scene, player, minions, caveSpawners, dt, elapsed, on
       continue;
     }
 
-    // 菁英哥布林：中遠距離（9.5 ~ 22 碼）且跳劈冷卻完成時發動隕星跳劈，否則追擊接近再劈砍
+    // 菁英哥布林：中遠距離（9.5 ~ 22 碼）且跳劈冷卻完成時發動隕星跳劈
     if (
       data.subtype === 'berserk_goblin' &&
       data.attackCooldown <= 0 &&
