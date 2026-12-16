@@ -1,5 +1,5 @@
-// boss_battle.js — 三階段線代 Boss 戰
-// Stage 1：固定式基底祭壇＋矩陣秩＋Householder 反彈護盾
+// boss_battle.js — 三階段線代 Boss 戰（艾爾登法環暗黑古銅金 UI + Boss 技能免疫提示版）
+// Stage 1：固定式基底祭壇＋矩陣秩＋Householder 反彈護盾（Boss 免疫基礎變形技能）
 // Stage 2：紫線扭曲空間與藍線對齊破防（7秒反應緩衝＋巨型火球＋砸地板碎石特效）
 // Stage 3：特徵向量・最後一擊（純線代無護罩版：固定矩陣 A=[[1,2],[2,1]]＋衝擊波推開＋火焰領域＋長按 F 蓄力 3 秒）
 
@@ -21,12 +21,12 @@ const STAGE2_REWARP_INTERVAL = 15.0;
 const ARENA_SHIFT_GRACE_SECONDS = 7.0;
 
 // Stage 3 核心數學常數（純線性代數無護罩版）
-const STAGE3_HP_THRESHOLD = 20; // Boss 血量 <= 20% 進入最終階段
-const STAGE3_MATRIX_A = [1, 2, 2, 1]; // A = [[1,2],[2,1]]，特徵向量 v1=[1,1](λ=3 > 0), v2=[1,-1](λ=-1 < 0)
-const STAGE3_FLAME_RADIUS = 22.0; // Boss 周圍火焰領域半徑
-const STAGE3_PUSHBACK_TARGET_DIST = 34.0; // 衝擊波將玩家推離至安全距離
-const STAGE3_CHARGE_DURATION = 3.0; // 長按 F 蓄力 3 秒
-const STAGE3_MAX_DEFLECTION_DEG = 3.5; // 共線偏轉容許上限
+const STAGE3_HP_THRESHOLD = 20;
+const STAGE3_MATRIX_A = [1, 2, 2, 1];
+const STAGE3_FLAME_RADIUS = 22.0;
+const STAGE3_PUSHBACK_TARGET_DIST = 34.0;
+const STAGE3_CHARGE_DURATION = 3.0;
+const STAGE3_MAX_DEFLECTION_DEG = 3.5;
 
 // Stage 2 Boss 輪替矩陣題庫
 const STAGE2_BOSS_CHALLENGES = [
@@ -40,6 +40,9 @@ const STAGE2_BOSS_CHALLENGES = [
 const bossState = {
   maxHp: 500,
   hp: 500,
+  ghostHp: 500,
+  recentDamage: 0,
+  recentDamageTimer: 0,
   phase: 1,
   stage: 1,
   isDead: false,
@@ -71,6 +74,7 @@ const bossState = {
 const playerState = {
   maxHp: 100,
   hp: 100,
+  ghostHp: 100,
   hurtCooldown: 0
 };
 
@@ -93,7 +97,7 @@ let lastBossRef = null;
 let customBossRoarHandler = null;
 let customAimProvider = null;
 
-// Stage 3 專屬 3D 物件（純火焰領域 + 中央核心，無任何方向劇透護罩）
+// Stage 3 專屬 3D 物件
 let stage3DomainGroup = null;
 let stage3FlameRing = null;
 let stage3FlameParticles = null;
@@ -122,19 +126,88 @@ let emberPoints = null;
 let emberData = [];
 const auraUniforms = [];
 
-// UI 元素
+// 艾爾登法環風格 UI 元素
 let playerHpFillEl = null;
+let playerHpGhostEl = null;
 let playerHpTextEl = null;
 let bossBarContainerEl = null;
 let bossNameEl = null;
+let bossDmgEl = null;
 let bossHpFillEl = null;
+let bossHpGhostEl = null;
 let warningBannerEl = null;
+let immuneToastEl = null;
+let immuneToastTimer = null;
 let flashOverlayEl = null;
 let mathHudEl = null;
 let stage3ChargeBoxEl = null;
 let stage3ChargeFillEl = null;
 let stage3ChargeTextEl = null;
 let victoryOverlayEl = null;
+
+function injectEldenBattleStyles() {
+  if (document.getElementById('elden-battle-ui-style')) return;
+  const style = document.createElement('style');
+  style.id = 'elden-battle-ui-style';
+  style.textContent = `
+    .er-bar-frame {
+      position: relative;
+      background: rgba(10, 9, 8, 0.88);
+      border: 1px solid rgba(212, 175, 55, 0.62);
+      box-shadow:
+        0 0 0 1px rgba(0, 0, 0, 0.95),
+        inset 0 0 8px rgba(0, 0, 0, 0.9),
+        0 4px 16px rgba(0, 0, 0, 0.72);
+      padding: 2px;
+    }
+
+    /* 四角菱形古銅鉚釘 */
+    .er-bar-frame::before,
+    .er-bar-frame::after {
+      content: '';
+      position: absolute;
+      width: 5px;
+      height: 5px;
+      background: #dfc17d;
+      transform: rotate(45deg);
+      top: 50%;
+      margin-top: -2.5px;
+      box-shadow: 0 0 5px rgba(223, 193, 125, 0.85);
+      z-index: 2;
+    }
+    .er-bar-frame::before { left: -3px; }
+    .er-bar-frame::after { right: -3px; }
+
+    .er-bar-track {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: #140909;
+      overflow: hidden;
+    }
+
+    .er-bar-ghost {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      background: linear-gradient(90deg, #a16207, #eab308);
+      transform-origin: left center;
+    }
+
+    .er-bar-fill-crimson {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      background: linear-gradient(180deg, #ef4444 0%, #991b1b 48%, #450a0a 100%);
+      box-shadow: inset 0 1px 0 rgba(255, 220, 220, 0.3);
+      transform-origin: left center;
+      transition: transform 0.08s ease-out;
+    }
+  `;
+  document.head.appendChild(style);
+}
 
 // ==========================================
 // 外部掛載與狀態查詢介面
@@ -153,6 +226,63 @@ export function isBossStage3Locked() {
 
 export function isBossInReactionGrace() {
   return bossState.reactionGraceTimer > 0 || bossState.stage === 3;
+}
+
+// ==========================================
+// Boss 技能免疫通知（跳出艾爾登提示詞＋抵抗波紋特效）
+// ==========================================
+export function notifyBossSkillImmune(scene, bossModel, skillLabel = '線性變形技能', skipBannerWarning = false) {
+  if (!bossModel || bossState.isDead) return;
+
+  playHitSound(false);
+
+  // 在 Boss 腳下產生古銅金抵抗光環，視覺回饋技能被霸主格擋
+  if (scene) {
+    const origin = {
+      x: bossModel.position.x,
+      y: lastPlayerRef ? lastPlayerRef.position.y : bossModel.position.y,
+      z: bossModel.position.z
+    };
+    spawnImpactFlash(scene, origin, 5.2, 0xdfc17d, false);
+  }
+
+  let titleText = `【霸主威壓・技能免疫】矩陣巨岩領主不受「${skillLabel}」影響`;
+  let guideText = '';
+
+  if (bossState.stage === 1) {
+    if (bossState.shieldRank > 0) {
+      guideText = `請改用 Q / E / R / F 擊碎周圍三座基底水晶（目前 rank(M) = ${bossState.shieldRank}），降維破盾後再輸出！`;
+    } else {
+      guideText = '基底護盾已碎裂（rank = 0），請直接以【左鍵魔力彈】攻擊 Boss 本體！';
+    }
+  } else {
+    guideText = '首領霸體無法直接施加基礎變形，請依空間基底規則進行破防！';
+  }
+
+  if (!skipBannerWarning) {
+    showBossWarning(`${titleText} — ${guideText}`, '#dfc17d');
+  }
+
+  if (immuneToastEl) {
+    immuneToastEl.innerHTML = `
+      <div style="font-size:13.5px;font-weight:700;letter-spacing:0.12em;color:#dfc17d;margin-bottom:4px;">
+        ❖ ${titleText}
+      </div>
+      <div style="font-size:12px;letter-spacing:0.06em;color:#e8dec8;">
+        ${guideText}
+      </div>
+    `;
+    immuneToastEl.style.opacity = '1';
+    immuneToastEl.style.transform = 'translate(-50%, 0px)';
+
+    if (immuneToastTimer) clearTimeout(immuneToastTimer);
+    immuneToastTimer = setTimeout(() => {
+      if (immuneToastEl) {
+        immuneToastEl.style.opacity = '0';
+        immuneToastEl.style.transform = 'translate(-50%, -8px)';
+      }
+    }, 3000);
+  }
 }
 
 function getCurrentPlayerAimXZ(player, explicitAimDirXZ = null) {
@@ -218,8 +348,8 @@ function isSpaceStrictlyCalibrated(mapInfo) {
   const tm = mapInfo.targetMatrix;
   return (
     Math.abs(tm[0] - 1) < 0.05 &&
-    Math.abs(tm[1]) < 0.05 &&
-    Math.abs(tm[2]) < 0.05 &&
+    Math.abs(tm[1] < 0.05) &&
+    Math.abs(tm[2] < 0.05) &&
     Math.abs(tm[3] - 1) < 0.05
   );
 }
@@ -265,126 +395,167 @@ function computeMatrixRank(columns) {
 }
 
 // ==========================================
-// 1. UI 與按鍵初始化
+// 1. UI 與按鍵初始化（艾爾登法環風格）
 // ==========================================
 export function initBossBattle() {
+  injectEldenBattleStyles();
+
+  // 1) 左上角玩家血條（280px 寬，與波次面板、矩陣銘牌縱向切齊）
   if (!document.getElementById('player-hp-box')) {
     const box = document.createElement('div');
     box.id = 'player-hp-box';
     Object.assign(box.style, {
       position: 'fixed',
-      bottom: '22px',
-      left: '20px',
-      width: '220px',
-      padding: '8px 10px',
-      background: 'rgba(15, 23, 42, 0.85)',
-      border: '1px solid rgba(248, 113, 113, 0.5)',
-      borderRadius: '8px',
-      color: '#f8fafc',
-      fontFamily: 'sans-serif',
-      fontSize: '12px',
-      zIndex: '10',
-      pointerEvents: 'none'
+      top: '22px',
+      left: '26px',
+      width: '280px',
+      color: '#e8dec8',
+      fontFamily: "'Cinzel', 'Noto Serif TC', 'PMingLiU', Georgia, serif",
+      zIndex: '20',
+      pointerEvents: 'none',
+      userSelect: 'none'
     });
     box.innerHTML = `
-      <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
-        <span style="font-weight:bold;color:#fca5a5;">拜倫 HP</span>
-        <span id="player-hp-text">100 / 100</span>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px;padding:0 2px;">
+        <span style="font-weight:600;font-size:13px;letter-spacing:0.18em;color:#dfc17d;text-shadow:0 1px 4px #000;">褪色者・拜倫</span>
+        <span id="player-hp-text" style="font-size:12px;letter-spacing:0.08em;color:#d6cbb5;text-shadow:0 1px 4px #000;">100 / 100</span>
       </div>
-      <div style="width:100%;height:10px;background:#1e293b;border-radius:5px;overflow:hidden;">
-        <div id="player-hp-fill" style="width:100%;height:100%;background:linear-gradient(90deg,#dc2626,#f87171);transition:width 0.15s;"></div>
+      <div class="er-bar-frame" style="width:100%;height:12px;box-sizing:border-box;">
+        <div class="er-bar-track">
+          <div id="player-hp-ghost" class="er-bar-ghost"></div>
+          <div id="player-hp-fill" class="er-bar-fill-crimson"></div>
+        </div>
       </div>
     `;
     document.body.appendChild(box);
     playerHpFillEl = document.getElementById('player-hp-fill');
+    playerHpGhostEl = document.getElementById('player-hp-ghost');
     playerHpTextEl = document.getElementById('player-hp-text');
   }
 
+  // 1.5) 畫面中上方艾爾登古銅金浮動提示框（Boss 技能免疫等重要提示詞）
+  if (!document.getElementById('boss-skill-immune-toast')) {
+    const toast = document.createElement('div');
+    toast.id = 'boss-skill-immune-toast';
+    Object.assign(toast.style, {
+      position: 'fixed',
+      top: '112px',
+      left: '50%',
+      transform: 'translate(-50%, -8px)',
+      maxWidth: 'min(620px, 84vw)',
+      padding: '12px 24px',
+      background: 'linear-gradient(90deg, rgba(10,9,8,0.2) 0%, rgba(12,10,8,0.94) 15%, rgba(12,10,8,0.94) 85%, rgba(10,9,8,0.2) 100%)',
+      borderTop: '1px solid rgba(223, 193, 125, 0.72)',
+      borderBottom: '1px solid rgba(223, 193, 125, 0.72)',
+      boxShadow: '0 8px 28px rgba(0, 0, 0, 0.85)',
+      textAlign: 'center',
+      fontFamily: "'Cinzel', 'Noto Serif TC', 'PMingLiU', Georgia, serif",
+      opacity: '0',
+      transition: 'opacity 0.22s ease, transform 0.22s ease',
+      pointerEvents: 'none',
+      zIndex: '28'
+    });
+    document.body.appendChild(toast);
+    immuneToastEl = toast;
+  }
+
+  // 2) 正下方艾爾登霸主級寬幅 Boss 大血條
   if (!document.getElementById('boss-hp-container')) {
     const bar = document.createElement('div');
     bar.id = 'boss-hp-container';
     Object.assign(bar.style, {
       position: 'fixed',
-      top: '16px',
+      bottom: '36px',
       left: '50%',
       transform: 'translateX(-50%)',
-      width: '480px',
-      maxWidth: '86vw',
+      width: 'min(760px, 66vw)',
       display: 'none',
-      zIndex: '10',
+      zIndex: '22',
       pointerEvents: 'none',
-      fontFamily: 'sans-serif'
+      userSelect: 'none',
+      fontFamily: "'Cinzel', 'Noto Serif TC', 'PMingLiU', Georgia, serif"
     });
     bar.innerHTML = `
-      <div id="boss-name-label" style="text-align:center;color:#fecaca;font-weight:bold;font-size:14px;text-shadow:0 2px 6px #000;margin-bottom:4px;">
-        矩陣巨岩領主 — Stage 1【基底祭壇・幾何反彈護盾】
+      <div id="boss-warning-banner" style="text-align:center;color:#dfc17d;font-size:13px;font-weight:600;letter-spacing:0.08em;margin-bottom:7px;text-shadow:0 2px 5px #000;min-height:18px;"></div>
+      <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:5px;padding:0 6px;">
+        <span id="boss-name-label" style="color:#efe5d1;font-weight:600;font-size:16px;letter-spacing:0.16em;text-shadow:0 0 12px rgba(212,175,55,0.45),0 2px 5px #000;">
+          矩陣巨岩領主 — STAGE I【基底祭壇・幾何反彈護盾】
+        </span>
+        <span id="boss-dmg-counter" style="color:#dfc17d;font-weight:700;font-size:15px;letter-spacing:0.1em;text-shadow:0 1px 4px #000;opacity:0;transition:opacity 0.25s;">0</span>
       </div>
-      <div style="width:100%;height:14px;background:rgba(15,23,42,0.85);border:1px solid #ef4444;border-radius:7px;overflow:hidden;">
-        <div id="boss-hp-fill" style="width:100%;height:100%;background:linear-gradient(90deg,#991b1b,#ef4444);transition:width 0.2s;"></div>
+      <div class="er-bar-frame" style="width:100%;height:14px;box-sizing:border-box;">
+        <div class="er-bar-track">
+          <div id="boss-hp-ghost" class="er-bar-ghost"></div>
+          <div id="boss-hp-fill" class="er-bar-fill-crimson"></div>
+        </div>
       </div>
-      <div id="boss-warning-banner" style="text-align:center;color:#fbbf24;font-size:13px;font-weight:bold;margin-top:6px;text-shadow:0 2px 4px #000;min-height:18px;"></div>
     `;
     document.body.appendChild(bar);
     bossBarContainerEl = bar;
     bossNameEl = document.getElementById('boss-name-label');
+    bossDmgEl = document.getElementById('boss-dmg-counter');
     bossHpFillEl = document.getElementById('boss-hp-fill');
+    bossHpGhostEl = document.getElementById('boss-hp-ghost');
     warningBannerEl = document.getElementById('boss-warning-banner');
   }
 
+  // 3) 右上角 Boss 數學戰術銘牌（位於座標監控面板下方）
   if (!document.getElementById('boss-math-hud')) {
     const hud = document.createElement('div');
     hud.id = 'boss-math-hud';
     Object.assign(hud.style, {
       position: 'fixed',
-      top: '85px',
-      right: '20px',
+      top: '112px',
+      right: '24px',
       width: '310px',
       padding: '12px 14px',
-      background: 'rgba(15, 23, 42, 0.88)',
-      border: '1px solid rgba(56, 189, 248, 0.55)',
-      borderRadius: '10px',
-      color: '#e2e8f0',
+      background: 'linear-gradient(180deg, rgba(16, 14, 12, 0.90), rgba(8, 7, 6, 0.94))',
+      border: '1px solid rgba(212, 175, 55, 0.55)',
+      borderRight: '2px solid #dfc17d',
+      color: '#e8dec8',
       fontFamily: 'Consolas, monospace',
       fontSize: '12px',
-      lineHeight: '1.55',
+      lineHeight: '1.52',
       display: 'none',
-      zIndex: '10',
+      zIndex: '19',
       pointerEvents: 'none',
-      boxShadow: '0 4px 20px rgba(0,0,0,0.45)'
+      boxShadow: '0 0 0 1px rgba(0,0,0,0.95), 0 6px 20px rgba(0,0,0,0.75)'
     });
     document.body.appendChild(hud);
     mathHudEl = hud;
   }
 
+  // 4) Stage 3 Eigenvector Strike 蓄力銘牌（位於正下方 Boss 大血條正上方）
   if (!document.getElementById('stage3-charge-box')) {
     const box = document.createElement('div');
     box.id = 'stage3-charge-box';
     Object.assign(box.style, {
       position: 'fixed',
-      bottom: '34px',
+      bottom: '104px',
       left: '50%',
       transform: 'translateX(-50%)',
-      width: '390px',
-      maxWidth: '84vw',
+      width: '440px',
+      maxWidth: '86vw',
       padding: '10px 14px',
-      background: 'rgba(15, 23, 42, 0.88)',
-      border: '1px solid rgba(251, 191, 36, 0.7)',
-      borderRadius: '10px',
-      color: '#fef3c7',
-      fontFamily: 'sans-serif',
-      fontSize: '12px',
+      background: 'linear-gradient(180deg, rgba(18, 15, 11, 0.92), rgba(9, 8, 7, 0.95))',
+      border: '1px solid rgba(223, 193, 125, 0.78)',
+      color: '#f3e8d2',
+      fontFamily: "'Cinzel', 'Noto Serif TC', serif",
+      fontSize: '12.5px',
       textAlign: 'center',
       display: 'none',
-      zIndex: '11',
+      zIndex: '23',
       pointerEvents: 'none',
-      boxShadow: '0 0 22px rgba(251, 191, 36, 0.28)'
+      boxShadow: '0 0 0 1px rgba(0,0,0,0.95), 0 0 24px rgba(223, 193, 125, 0.25)'
     });
     box.innerHTML = `
-      <div id="stage3-charge-text" style="font-weight:bold;margin-bottom:6px;letter-spacing:0.5px;">
-        ⚡ 長按 [F] 蓄力 3 秒發動 Eigenvector Strike
+      <div id="stage3-charge-text" style="font-weight:600;letter-spacing:0.08em;margin-bottom:6px;color:#dfc17d;">
+        ✦ 長按 [F] 蓄力 3 秒發動 Eigenvector Strike
       </div>
-      <div style="width:100%;height:12px;background:#0f172a;border-radius:6px;overflow:hidden;border:1px solid #475569;">
-        <div id="stage3-charge-fill" style="width:0%;height:100%;background:linear-gradient(90deg,#38bdf8,#fbbf24,#ffffff);transition:width 0.05s linear;"></div>
+      <div class="er-bar-frame" style="width:100%;height:11px;box-sizing:border-box;">
+        <div class="er-bar-track" style="background:#14110c;">
+          <div id="stage3-charge-fill" style="width:0%;height:100%;background:linear-gradient(90deg,#9c824a,#dfc17d,#fffbeb);transition:width 0.05s linear;"></div>
+        </div>
       </div>
     `;
     document.body.appendChild(box);
@@ -399,11 +570,11 @@ export function initBossBattle() {
     Object.assign(flash.style, {
       position: 'fixed',
       inset: '0',
-      background: 'rgba(220, 38, 38, 0.35)',
+      background: 'rgba(153, 27, 27, 0.38)',
       opacity: '0',
       pointerEvents: 'none',
       transition: 'opacity 0.18s',
-      zIndex: '9'
+      zIndex: '15'
     });
     document.body.appendChild(flash);
     flashOverlayEl = flash;
@@ -414,7 +585,6 @@ export function initBossBattle() {
     window.addEventListener('keydown', (e) => {
       const key = e.key.toLowerCase();
 
-      // Stage 3 長按 F 蓄力（獨立監聽，支援按住不放）
       if (key === 'f' && bossState.stage === 3 && !bossState.isDead && !bossState.stage3Dying) {
         if (!bossState.stage3RequireReleaseF) {
           bossState.stage3HoldingF = true;
@@ -460,24 +630,26 @@ function showVictoryOverlay() {
   Object.assign(overlay.style, {
     position: 'fixed',
     inset: '0',
-    background: 'rgba(2, 6, 23, 0.72)',
+    background: 'radial-gradient(circle at center, rgba(12, 10, 8, 0.72) 0%, rgba(4, 3, 3, 0.90) 100%)',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: '50',
-    fontFamily: 'sans-serif'
+    fontFamily: "'Cinzel', 'Noto Serif TC', 'PMingLiU', Georgia, serif"
   });
   overlay.innerHTML = `
-    <div style="background:rgba(15,23,42,0.95);border:2px solid #fbbf24;border-radius:16px;padding:28px 36px;text-align:center;color:#f8fafc;max-width:460px;box-shadow:0 0 40px rgba(251,191,36,0.35);">
-      <div style="font-size:13px;color:#38bdf8;letter-spacing:2px;margin-bottom:6px;">EIGENVECTOR STRIKE COMPLETE</div>
-      <h2 style="margin:0 0 12px 0;font-size:26px;color:#fde047;">矩陣巨岩領主 已徹底擊破！</h2>
-      <p style="font-size:14px;color:#cbd5e1;line-height:1.65;margin:0 0 18px 0;">
-        你透過彈道實驗，從固定變換矩陣 <b>A = [[1,2],[2,1]]</b> 中成功區分出反向特徵軸 (λ = -1) 與正向特徵軸 (λ = 3)，並以不偏轉的 <b>A·v = 3v</b> 最後一擊貫穿核心！
+    <div style="width:100%;background:linear-gradient(90deg, transparent 0%, rgba(10,9,8,0.95) 20%, rgba(10,9,8,0.95) 80%, transparent 100%);border-top:1px solid rgba(223,193,125,0.65);border-bottom:1px solid rgba(223,193,125,0.65);padding:34px 24px;text-align:center;color:#f3e8d2;">
+      <div style="font-size:13px;color:#9c824a;letter-spacing:0.35em;margin-bottom:8px;">DEMIGOD FELLED ・ EIGENVECTOR STRIKE</div>
+      <h2 style="margin:0 0 14px 0;font-size:32px;font-weight:600;letter-spacing:0.22em;color:#dfc17d;text-shadow:0 0 24px rgba(223,193,125,0.6);">
+        矩陣巨岩領主 已討伐
+      </h2>
+      <p style="font-size:14px;color:#cfc3ab;line-height:1.75;max-width:520px;margin:0 auto 16px auto;">
+        你透過彈道實驗，從固定變換矩陣 <b style="color:#dfc17d;">A = [[1,2],[2,1]]</b> 中成功區分出反向特徵軸 (λ = -1) 與正向特徵軸 (λ = 3)，並以不偏轉的 <b style="color:#dfc17d;">A·v = 3v</b> 最後一擊貫穿核心！
       </p>
-      <div style="font-size:12px;color:#94a3b8;margin-bottom:20px;">
-        最終階段嘗試次數：${Math.max(1, bossState.stage3Attempts)} 次 ｜ 剩餘血量：${Math.ceil(playerState.hp)} / ${playerState.maxHp}
+      <div style="font-size:12px;color:#a99672;letter-spacing:0.1em;margin-bottom:22px;">
+        最終階段嘗試次數：${Math.max(1, bossState.stage3Attempts)} 次 ｜ 剩餘生命值：${Math.ceil(playerState.hp)} / ${playerState.maxHp}
       </div>
-      <button id="victory-restore-btn" style="padding:10px 22px;font-size:14px;font-weight:bold;color:#0f172a;background:linear-gradient(90deg,#38bdf8,#fbbf24);border:none;border-radius:8px;cursor:pointer;">
+      <button id="victory-restore-btn" style="padding:10px 28px;font-family:inherit;font-size:14px;font-weight:600;letter-spacing:0.16em;color:#0c0a09;background:linear-gradient(180deg,#efe0b9,#c5a059);border:1px solid #fffbeb;cursor:pointer;box-shadow:0 0 18px rgba(223,193,125,0.4);">
         還原原本世界繼續探索
       </button>
     </div>
@@ -513,41 +685,44 @@ function updateMathHud() {
     const dimColor =
       rank === 3 ? '#f87171' :
       rank === 2 ? '#fb923c' :
-      rank === 1 ? '#facc15' :
+      rank === 1 ? '#dfc17d' :
                    '#4ade80';
 
     const statusRows = basisCrystals.map((c) => {
       const hex = '#' + c.color.toString(16).padStart(6, '0');
       const stateText = c.alive
-        ? `<span style="color:#4ade80;">● 啟動中</span>`
-        : `<span style="color:#94a3b8;">⏳ ${Math.ceil(c.respawnTimer)}s 後重生</span>`;
+        ? `<span style="color:#dfc17d;">✦ 啟動中</span>`
+        : `<span style="color:#a99672;">⏳ ${Math.ceil(c.respawnTimer)}s 後重生</span>`;
       return `<div style="display:flex;justify-content:space-between;font-size:11px;">
         <span style="color:${hex};font-weight:bold;">${c.name}</span>
         <span>${stateText}</span>
       </div>`;
     }).join('');
 
+    mathHudEl.style.borderColor = 'rgba(212, 175, 55, 0.55)';
+    mathHudEl.style.borderRightColor = '#dfc17d';
+
     mathHudEl.innerHTML = `
-      <div style="color:#38bdf8;font-weight:bold;margin-bottom:6px;border-bottom:1px solid #334155;padding-bottom:4px;">
-        📐 STAGE 1：固定基底與矩陣秩 (Rank)
+      <div style="font-family:'Cinzel','Noto Serif TC',serif;color:#dfc17d;font-weight:600;letter-spacing:0.08em;margin-bottom:6px;border-bottom:1px solid rgba(212,175,55,0.28);padding-bottom:4px;">
+        📐 STAGE I：固定基底與矩陣秩 (Rank)
       </div>
-      <div style="color:#94a3b8;font-size:11px;margin-bottom:4px;">基底矩陣 M = [b₁ | b₂ | b₃]：</div>
-      <div style="background:#0f172a;padding:6px 8px;border-radius:6px;text-align:center;font-size:13px;letter-spacing:1px;">
+      <div style="color:#a99672;font-size:11px;margin-bottom:4px;">基底矩陣 M = [b₁ | b₂ | b₃]：</div>
+      <div style="background:rgba(0,0,0,0.58);border:1px solid rgba(212,175,55,0.25);padding:6px 8px;text-align:center;font-size:13px;letter-spacing:1px;">
         ⎡ <span style="color:#f87171">${cols[0][0]}</span> &nbsp; <span style="color:#4ade80">${cols[1][0]}</span> &nbsp; <span style="color:#60a5fa">${cols[2][0]}</span> ⎤<br>
         ⎢ <span style="color:#f87171">${cols[0][1]}</span> &nbsp; <span style="color:#4ade80">${cols[1][1]}</span> &nbsp; <span style="color:#60a5fa">${cols[2][1]}</span> ⎥<br>
         ⎣ <span style="color:#f87171">${cols[0][2]}</span> &nbsp; <span style="color:#4ade80">${cols[1][2]}</span> &nbsp; <span style="color:#60a5fa">${cols[2][2]}</span> ⎦
       </div>
       <div style="margin-top:8px;">
-        高斯消去結果：<strong style="color:#38bdf8;font-size:14px;">rank(M) = ${rank}</strong>
+        高斯消去結果：<strong style="color:#dfc17d;font-size:14px;">rank(M) = ${rank}</strong>
       </div>
       <div style="margin-top:2px;">
         護盾維度：<strong style="color:${dimColor};">${dimLabel}</strong>
       </div>
-      <div style="margin-top:6px;padding-top:6px;border-top:1px solid #334155;display:flex;flex-direction:column;gap:2px;">
+      <div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(212,175,55,0.25);display:flex;flex-direction:column;gap:2px;">
         ${statusRows}
       </div>
-      <div style="margin-top:6px;color:#fbbf24;font-size:11px;">
-        ⚠️ 靠近祭壇按 <b>Q/E/R/F</b> 破水晶 ｜ 測試鍵：<b>P</b>(進S2) / <b>K</b>(進S3)
+      <div style="margin-top:6px;color:#dfc17d;font-size:11px;">
+        ✦ Boss 免疫變形技能！靠近祭壇按 <b>Q/E/R/F</b> 破水晶
       </div>
     `;
   } else if (bossState.stage === 2) {
@@ -562,45 +737,46 @@ function updateMathHud() {
     const f = (n) => (Math.abs(n) < 0.005 ? ' 0.00' : (n >= 0 ? ' ' : '') + n.toFixed(2));
 
     mathHudEl.style.borderColor = cal
-      ? 'rgba(56, 189, 248, 0.85)'
-      : 'rgba(232, 121, 249, 0.65)';
+      ? 'rgba(223, 193, 125, 0.85)'
+      : 'rgba(192, 132, 252, 0.65)';
+    mathHudEl.style.borderRightColor = cal ? '#dfc17d' : '#c084fc';
 
     const timerBadge = graceActive
-      ? `<span style="color:#38bdf8;font-size:11px;font-weight:bold;">反應緩衝 ${bossState.reactionGraceTimer.toFixed(1)}s</span>`
-      : `<span style="color:#94a3b8;font-size:11px;">下輪變換 ${remainSec.toFixed(0)}s</span>`;
+      ? `<span style="color:#dfc17d;font-size:11px;font-weight:bold;">反應緩衝 ${bossState.reactionGraceTimer.toFixed(1)}s</span>`
+      : `<span style="color:#a99672;font-size:11px;">下輪變換 ${remainSec.toFixed(0)}s</span>`;
 
     mathHudEl.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;border-bottom:1px solid #334155;padding-bottom:4px;">
-        <span style="color:#e879f9;font-weight:bold;">🔥 STAGE 2：藍線對齊紫線</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;border-bottom:1px solid rgba(212,175,55,0.28);padding-bottom:4px;">
+        <span style="font-family:'Cinzel','Noto Serif TC',serif;color:#e879f9;font-weight:600;">🔥 STAGE II：藍線對齊紫線</span>
         ${timerBadge}
       </div>
-      <div style="color:#cbd5e1;font-size:11px;margin-bottom:4px;">紫線扭曲：${mapInfo.presetName}</div>
-      <div style="background:#0f172a;padding:6px 8px;border-radius:6px;font-size:12px;line-height:1.45;">
+      <div style="color:#cfc3ab;font-size:11px;margin-bottom:4px;">紫線扭曲：${mapInfo.presetName}</div>
+      <div style="background:rgba(0,0,0,0.58);border:1px solid rgba(212,175,55,0.25);padding:6px 8px;font-size:12px;line-height:1.45;">
         <div style="color:#d8b4fe;">紫線 A = ⎡${f(A[0])} ${f(A[1])} ⎤</div>
         <div style="color:#d8b4fe;margin-bottom:4px;">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;⎣${f(A[2])} ${f(A[3])} ⎦</div>
-        <div style="color:#38bdf8;">藍線 B = ⎡${f(B[0])} ${f(B[1])} ⎤</div>
-        <div style="color:#38bdf8;margin-bottom:4px;">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;⎣${f(B[2])} ${f(B[3])} ⎦</div>
-        <div style="color:${cal ? '#4ade80' : '#f472b6'};border-top:1px dashed #334155;padding-top:4px;">
+        <div style="color:#dfc17d;">藍線 B = ⎡${f(B[0])} ${f(B[1])} ⎤</div>
+        <div style="color:#dfc17d;margin-bottom:4px;">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;⎣${f(B[2])} ${f(B[3])} ⎦</div>
+        <div style="color:${cal ? '#4ade80' : '#f472b6'};border-top:1px dashed rgba(212,175,55,0.3);padding-top:4px;">
           B⁻¹A = ⎡${f(net[0])} ${f(net[1])} ⎤ ${cal ? '(= I ✓)' : '(≠ I)'}
         </div>
         <div style="color:${cal ? '#4ade80' : '#f472b6'};">
           &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;⎣${f(net[2])} ${f(net[3])} ⎦
         </div>
       </div>
-      <div style="margin-top:6px;font-size:11px;color:${cal ? '#38bdf8' : '#fbbf24'};">
+      <div style="margin-top:6px;font-size:11px;color:${cal ? '#dfc17d' : '#f3e8d2'};">
         ${cal
-          ? '⚡ 藍線已與紫線同向重合！子彈直線破防！'
+          ? '✦ 藍線已與紫線同向重合！子彈直線破防！'
           : `💡 操作提示：${challenge.hint}`}
       </div>
-      <div style="margin-top:4px;color:#94a3b8;font-size:11px;">
-        按 <b>T</b> 重置藍線 B ｜ 測試鍵：<b>O</b> 切換紫線 / <b>K</b> 跳至 Stage 3
+      <div style="margin-top:4px;color:#a99672;font-size:11px;">
+        按 <b>T</b> 重置藍線 B ｜ 測試鍵：<b>O</b> 切換紫線 / <b>K</b> 進 Stage 3
       </div>
     `;
   } else {
-    // Stage 3：純線性代數無護罩版
-    mathHudEl.style.borderColor = 'rgba(251, 191, 36, 0.85)';
+    mathHudEl.style.borderColor = 'rgba(223, 193, 125, 0.85)';
+    mathHudEl.style.borderRightColor = '#dfc17d';
 
-    let testReadout = '<span style="color:#94a3b8;">尚未發射測試子彈（左鍵射擊觀察偏轉）</span>';
+    let testReadout = '<span style="color:#a99672;">尚未發射測試子彈（左鍵射擊觀察偏轉）</span>';
     if (bossState.stage3LastTestDeflectionDeg !== null) {
       const deg = bossState.stage3LastTestDeflectionDeg;
       if (deg <= STAGE3_MAX_DEFLECTION_DEG) {
@@ -608,42 +784,42 @@ function updateMathHud() {
       } else if (deg >= 180 - STAGE3_MAX_DEFLECTION_DEG) {
         testReadout = `<span style="color:#c084fc;font-weight:bold;">夾角 ${deg.toFixed(1)}° — 反向共線！(λ < 0，彈道倒飛!)</span>`;
       } else if (deg <= 9.0) {
-        testReadout = `<span style="color:#fbbf24;">夾角 ${deg.toFixed(1)}° — 接近正向特徵向量，請微調</span>`;
+        testReadout = `<span style="color:#dfc17d;">夾角 ${deg.toFixed(1)}° — 接近正向特徵向量，請微調</span>`;
       } else {
         testReadout = `<span style="color:#f87171;">夾角 ${deg.toFixed(1)}° — 發生偏轉，非特徵向量</span>`;
       }
     }
 
     mathHudEl.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;border-bottom:1px solid #334155;padding-bottom:4px;">
-        <span style="color:#fbbf24;font-weight:bold;">⚡ STAGE 3：特徵向量・最後一擊</span>
-        <span style="color:#f97316;font-size:11px;">矩陣已鎖定</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;border-bottom:1px solid rgba(212,175,55,0.28);padding-bottom:4px;">
+        <span style="font-family:'Cinzel','Noto Serif TC',serif;color:#dfc17d;font-weight:600;">⚡ STAGE III：特徵向量・最後一擊</span>
+        <span style="color:#f97316;font-size:11px;">矩陣鎖定</span>
       </div>
-      <div style="background:#0f172a;padding:7px 8px;border-radius:6px;font-size:12px;line-height:1.5;text-align:center;">
-        <div style="color:#e879f9;font-weight:bold;">最終固定變換矩陣 A</div>
-        <div style="color:#f8fafc;font-size:14px;letter-spacing:2px;margin:2px 0;">
+      <div style="background:rgba(0,0,0,0.58);border:1px solid rgba(212,175,55,0.28);padding:7px 8px;font-size:12px;line-height:1.5;text-align:center;">
+        <div style="color:#dfc17d;font-weight:bold;">最終固定變換矩陣 A</div>
+        <div style="color:#f3e8d2;font-size:14px;letter-spacing:2px;margin:2px 0;">
           ⎡ 1 &nbsp; 2 ⎤<br>
           ⎣ 2 &nbsp; 1 ⎦
         </div>
-        <div style="color:#38bdf8;font-size:11px;">尋找滿足 A·v = λ·v 且 λ > 0（不偏轉且不反向）的方向</div>
+        <div style="color:#cfc3ab;font-size:11px;">尋找滿足 A·v = λ·v 且 λ > 0（不偏轉且不反向）的方向</div>
       </div>
       <div style="margin-top:8px;font-size:11px;">
-        <div style="color:#cbd5e1;">① 普通射擊實驗觀察：</div>
+        <div style="color:#e8dec8;">① 普通射擊實驗觀察：</div>
         <div style="margin-top:2px;">
           <span style="color:#38bdf8;">━ 青白線</span> 原始方向 v &nbsp;|&nbsp; <span style="color:#f472b6;">━ 桃紅線</span> 變換後 A·v
         </div>
-        <div style="margin-top:4px;padding:4px 6px;background:rgba(2,6,23,0.65);border-radius:5px;">
+        <div style="margin-top:4px;padding:4px 6px;background:rgba(0,0,0,0.65);border:1px solid rgba(212,175,55,0.2);">
           ${testReadout}
         </div>
       </div>
-      <div style="margin-top:7px;font-size:11px;color:#fde047;line-height:1.45;">
+      <div style="margin-top:7px;font-size:11px;color:#dfc17d;line-height:1.45;">
         ② 站在火焰領域外，以正向特徵方向瞄準 Boss，<b>長按 [F] 蓄力 3 秒</b>發動最後一擊！
       </div>
     `;
   }
 }
 
-export function showBossWarning(text, color = '#fbbf24') {
+export function showBossWarning(text, color = '#dfc17d') {
   if (!warningBannerEl) return;
   warningBannerEl.style.color = color;
   warningBannerEl.textContent = text;
@@ -657,11 +833,18 @@ export function damageBoss(rawAmount) {
   if (bossState.isDead || bossState.stage3Dying) return;
 
   if (bossState.stage === 3) {
-    showBossWarning('普通子彈僅供方向測試！請找出滿足 A·v = λ·v (λ > 0) 的方向後【長按 F 蓄力 3 秒】！', '#fbbf24');
+    showBossWarning('普通子彈僅供方向測試！請找出滿足 A·v = λ·v (λ > 0) 的方向後【長按 F 蓄力 3 秒】！', '#dfc17d');
     return;
   }
 
+  const prevHp = bossState.hp;
   bossState.hp = Math.max(0, bossState.hp - rawAmount);
+  const actualDealt = prevHp - bossState.hp;
+
+  if (actualDealt > 0) {
+    bossState.recentDamage += actualDealt;
+    bossState.recentDamageTimer = 1.8;
+  }
 
   if (bossState.stage === 2 && bossState.hp <= STAGE3_HP_THRESHOLD) {
     bossState.hp = STAGE3_HP_THRESHOLD;
@@ -683,7 +866,7 @@ export function damageBoss(rawAmount) {
 
   if (bossState.hp <= 0) {
     bossState.isDead = true;
-    showBossWarning('BOSS 已擊倒！', '#4ade80');
+    showBossWarning('DEMIGOD FELLED — BOSS 已擊倒！', '#dfc17d');
   }
   updateHpUi();
 }
@@ -695,11 +878,11 @@ export function enterBossPhase2UI() {
     bossState.hp = bossState.maxHp * 0.5;
   }
   if (bossNameEl) {
-    bossNameEl.textContent = '矩陣巨岩領主 — 第二階段【深淵紫焰・基底對齊破防】';
-    bossNameEl.style.color = '#d8b4fe';
+    bossNameEl.textContent = '矩陣巨岩領主 — STAGE II【深淵紫焰・基底對齊破防】';
+    bossNameEl.style.color = '#e9d5ff';
   }
   if (bossHpFillEl) {
-    bossHpFillEl.style.background = 'linear-gradient(90deg, #581c87, #9333ea)';
+    bossHpFillEl.style.background = 'linear-gradient(180deg, #c026d3 0%, #7e22ce 50%, #3b0764 100%)';
   }
   updateHpUi();
   updateMathHud();
@@ -707,13 +890,19 @@ export function enterBossPhase2UI() {
 
 function updateHpUi() {
   if (playerHpFillEl) {
-    playerHpFillEl.style.width = `${(playerState.hp / playerState.maxHp) * 100}%`;
+    playerHpFillEl.style.transform = `scaleX(${Math.max(0, playerState.hp / playerState.maxHp)})`;
+  }
+  if (playerHpGhostEl) {
+    playerHpGhostEl.style.transform = `scaleX(${Math.max(0, playerState.ghostHp / playerState.maxHp)})`;
   }
   if (playerHpTextEl) {
     playerHpTextEl.textContent = `${Math.ceil(playerState.hp)} / ${playerState.maxHp}`;
   }
   if (bossHpFillEl) {
-    bossHpFillEl.style.width = `${(bossState.hp / bossState.maxHp) * 100}%`;
+    bossHpFillEl.style.transform = `scaleX(${Math.max(0, bossState.hp / bossState.maxHp)})`;
+  }
+  if (bossHpGhostEl) {
+    bossHpGhostEl.style.transform = `scaleX(${Math.max(0, bossState.ghostHp / bossState.maxHp)})`;
   }
 }
 
@@ -724,14 +913,15 @@ function damagePlayer(amount, isInvincible) {
   playPlayerHurtSound();
 
   if (flashOverlayEl) {
-    flashOverlayEl.style.background = 'rgba(220, 38, 38, 0.35)';
+    flashOverlayEl.style.background = 'rgba(153, 27, 27, 0.38)';
     flashOverlayEl.style.opacity = '1';
     setTimeout(() => (flashOverlayEl.style.opacity = '0'), 160);
   }
 
   if (playerState.hp <= 0) {
-    showBossWarning('你已陣亡！已自動回滿血量繼續測試', '#f87171');
+    showBossWarning('YOU DIED — 意志重燃，已自動恢復生命繼續試煉', '#f87171');
     playerState.hp = playerState.maxHp;
+    playerState.ghostHp = playerState.maxHp;
   }
   updateHpUi();
 }
@@ -1169,7 +1359,7 @@ function destroyCrystal(scene, crystal) {
 
   const rank = bossState.shieldRank;
   if (rank > 0) {
-    showBossWarning(`擊碎 ${crystal.name}！rank(M) 降至 ${rank}（30秒後重生）`, '#38bdf8');
+    showBossWarning(`擊碎 ${crystal.name}！rank(M) 降至 ${rank}（30秒後重生）`, '#dfc17d');
   } else {
     showBossWarning('所有基底歸零（rank = 0）！護盾已碎裂，趁 30 秒內全力輸出 Boss！', '#4ade80');
   }
@@ -1203,7 +1393,7 @@ export function checkCrystalBulletHit(scene, bulletPos) {
       setTimeout(() => {
         if (c.alive && c.crystalGroup) c.crystalGroup.scale.setScalar(1.0);
       }, 110);
-      showBossWarning(`【護盾免疫】普通子彈無法破壞 ${c.name}！請靠近按 Q / E / R / F 技能！`, '#fbbf24');
+      showBossWarning(`【護盾免疫】普通子彈無法破壞 ${c.name}！請靠近按 Q / E / R / F 技能！`, '#dfc17d');
       return true;
     }
   }
@@ -1460,7 +1650,6 @@ function advanceStage2BossChallenge(isEmergencyShift = false, sceneRef = null) {
 function buildStage3DomainAndCore(scene, bossPos, floorY) {
   disposeStage3Visuals(scene);
 
-  // 1) 火焰領域（半徑 22 單位，防止玩家貼近 Boss 硬打）
   stage3DomainGroup = new THREE.Group();
   stage3DomainGroup.userData.keepInStage2 = true;
   stage3DomainGroup.position.set(bossPos.x, floorY + 0.14, bossPos.z);
@@ -1502,7 +1691,6 @@ function buildStage3DomainAndCore(scene, bossPos, floorY) {
   });
   stage3DomainGroup.add(new THREE.Mesh(innerHazardGeo, innerHazardMat));
 
-  // 火焰領域上升餘燼粒子
   const fCount = 120;
   const fPos = new Float32Array(fCount * 3);
   stage3FlameParticleData = [];
@@ -1534,7 +1722,6 @@ function buildStage3DomainAndCore(scene, bossPos, floorY) {
   stage3DomainGroup.add(stage3FlameParticles);
   scene.add(stage3DomainGroup);
 
-  // 2) Boss 中央蓄力核心（純對稱發光核心，無任何方向性護罩或開口劇透）
   stage3CoreGroup = new THREE.Group();
   stage3CoreGroup.userData.keepInStage2 = true;
   stage3CoreGroup.position.set(bossPos.x, floorY, bossPos.z);
@@ -1565,7 +1752,6 @@ function buildStage3DomainAndCore(scene, bossPos, floorY) {
 
   scene.add(stage3CoreGroup);
 
-  // 3) 玩家蓄力魔法陣與原始瞄準基準線（僅顯示玩家原始方向 v，不劇透 A·v）
   stage3ChargeVisualGroup = new THREE.Group();
   stage3ChargeVisualGroup.userData.keepInStage2 = true;
   stage3ChargeVisualGroup.visible = false;
@@ -1662,21 +1848,17 @@ function enterStage3(scene, player, bossModel) {
     });
   }
 
-  // 鎖定固定最終矩陣 A=[[1,2],[2,1]]，隱藏藍色基底箭頭
   enterStage3MapMode(STAGE3_MATRIX_A, '最終特徵矩陣 A = [[1,2],[2,1]]', 1.8);
 
   const floorY = getStage2FloorY();
   bossModel.position.y = Math.max(bossModel.position.y, floorY);
 
-  // 建立火焰領域與無劇透中央核心
   buildStage3DomainAndCore(scene, bossModel.position, floorY);
 
-  // 播放吼叫動作與大型擊退衝擊波
   playPhase2Sound();
   playBossRoarAnimation(bossModel);
   spawnArenaShiftRoarVfx(scene, bossModel.position, 0xff5500, 0xfbbf24);
 
-  // 啟動玩家推開衝擊波
   const dx = player.position.x - bossModel.position.x;
   const dz = player.position.z - bossModel.position.z;
   const dist = Math.hypot(dx, dz);
@@ -1691,11 +1873,11 @@ function enterStage3(scene, player, bossModel) {
   bossState.stage3PushbackTimer = bossState.stage3PushbackDuration;
 
   if (bossNameEl) {
-    bossNameEl.textContent = '矩陣巨岩領主 — STAGE 3【最終蓄力・Eigenvector: The Final Direction】';
+    bossNameEl.textContent = '矩陣巨岩領主 — STAGE III【最終蓄力・Eigenvector: The Final Direction】';
     bossNameEl.style.color = '#fde047';
   }
   if (bossHpFillEl) {
-    bossHpFillEl.style.background = 'linear-gradient(90deg, #ea580c, #facc15)';
+    bossHpFillEl.style.background = 'linear-gradient(180deg, #facc15 0%, #ea580c 50%, #7c2d12 100%)';
   }
   if (stage3ChargeBoxEl) {
     stage3ChargeBoxEl.style.display = 'block';
@@ -1749,11 +1931,8 @@ export function spawnStage3TestTraces(scene, originPos, rawDirXZ, transformedDir
   const y = getStage2FloorY() + 0.6;
   const start = { x: originPos.x, y, z: originPos.z };
 
-  // 青白線：原始瞄準方向 v
   spawnBeamSegment(scene, start, rx, rz, 44, 0.16, 0x38bdf8, 0.55, 2.2);
 
-  // 變換後 A·v 軌跡顏色：
-  // 綠金 = 正向特徵向量 (λ > 0) | 亮紫 = 反向特徵向量 (λ < 0，倒飛 180°) | 桃紅 = 非特徵向量偏轉
   const isPosEigen = deflectionDeg <= STAGE3_MAX_DEFLECTION_DEG;
   const isNegEigen = deflectionDeg >= 180 - STAGE3_MAX_DEFLECTION_DEG;
   const traceColor = isPosEigen ? 0x4ade80 : (isNegEigen ? 0xc084fc : 0xf43f5e);
@@ -1774,12 +1953,10 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
 
   bossState.stage3Attempts += 1;
 
-  // 1) 取得玩家原始瞄準單位向量 v
   const aim = getCurrentPlayerAimXZ(player, explicitAimDirXZ);
   const vx = aim.x;
   const vz = aim.z;
 
-  // 2) 套用固定最終矩陣 A=[[1,2],[2,1]] 計算變換後方向 w = A*v / ||A*v||
   const A = STAGE3_MATRIX_A;
   const rawWx = A[0] * vx + A[1] * vz;
   const rawWz = A[2] * vx + A[3] * vz;
@@ -1787,13 +1964,11 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
   const wx = rawWx / wLen;
   const wz = rawWz / wLen;
 
-  // 3) 計算原始方向 v 與變換後方向 w 的夾角（檢驗共線與特徵值正負號）
   const colDot = Math.max(-1, Math.min(1, vx * wx + vz * wz));
   const deflectionDeg = Math.acos(colDot) * (180 / Math.PI);
   const isPosEigenvector = deflectionDeg <= STAGE3_MAX_DEFLECTION_DEG;
   const isNegEigenvector = deflectionDeg >= 180 - STAGE3_MAX_DEFLECTION_DEG;
 
-  // 4) 檢查變換後射線是否正向命中 Boss 核心
   const dx = bossModel.position.x - player.position.x;
   const dz = bossModel.position.z - player.position.z;
   const forwardProj = dx * wx + dz * wz;
@@ -1803,11 +1978,9 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
   const y = getStage2FloorY() + 1.8;
   const origin = { x: player.position.x, y, z: player.position.z };
 
-  // 先畫出原始方向殘影線，對照變換後的實際光束
   spawnBeamSegment(scene, { x: origin.x, y: y - 0.8, z: origin.z }, vx, vz, 55, 0.25, 0x38bdf8, 0.55, 1.8);
 
   if (isNegEigenvector) {
-    // 失敗 1：雖是特徵向量 (v2=[1,-1])，但 λ = -1 < 0 導致攻擊 180° 往身後倒飛
     playHitSound(false);
     spawnBeamSegment(scene, origin, wx, wz, 65, 1.15, 0xc084fc, 0.95, 1.4);
     spawnImpactFlash(scene, { x: origin.x, y: getStage2FloorY(), z: origin.z }, 5.5, 0xc084fc, false);
@@ -1819,7 +1992,6 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
   }
 
   if (!isPosEigenvector) {
-    // 失敗 2：非特徵向量，光束偏轉射偏
     playHitSound(false);
     spawnBeamSegment(scene, origin, wx, wz, 65, 0.95, 0xf43f5e, 0.92, 1.2);
     spawnImpactFlash(scene, { x: origin.x, y: getStage2FloorY(), z: origin.z }, 5.0, 0xf43f5e, false);
@@ -1831,7 +2003,6 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
   }
 
   if (!hitBossCore) {
-    // 失敗 3：是正向特徵向量，但站位或方向沒對準 Boss 核心
     playHitSound(false);
     spawnBeamSegment(scene, origin, wx, wz, 75, 1.1, 0x38bdf8, 0.95, 1.2);
     showBossWarning(
@@ -1841,7 +2012,6 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
     return false;
   }
 
-  // 成功！貫穿核心的 Eigenvector Strike 最終一擊 (A·v = 3v)
   playPhase2Sound();
   playHitSound(true);
 
@@ -1858,6 +2028,8 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
     }, 320);
   }
 
+  bossState.recentDamage += bossState.hp;
+  bossState.recentDamageTimer = 2.4;
   bossState.stage3Dying = true;
   bossState.stage3DeathTimer = 2.4;
   bossState.hp = 0;
@@ -1865,7 +2037,7 @@ export function fireEigenvectorStrike(scene, player, bossModel, explicitAimDirXZ
 
   spawnGroundSlamVfx(scene, bossModel.position, 26, 0xfde047, true);
   spawnArenaShiftRoarVfx(scene, bossModel.position, 0xfde047, 0x38bdf8);
-  showBossWarning('⚡【EIGENVECTOR STRIKE 命中核心】A·v = 3v 正向貫穿成功！矩陣巨岩領主正在崩解！', '#4ade80');
+  showBossWarning('⚡【EIGENVECTOR STRIKE 命中核心】A·v = 3v 正向貫穿成功！矩陣巨岩領主正在崩解！', '#dfc17d');
 
   if (stage3ChargeBoxEl) {
     stage3ChargeBoxEl.style.display = 'none';
@@ -2526,7 +2698,7 @@ export function clearBossTelegraphs(scene) {
 }
 
 // ==========================================
-// 6. 每幀更新
+// 6. 每幀更新（含黃色殘影扣血平滑插值）
 // ==========================================
 export function updateBossBattle(
   scene,
@@ -2541,6 +2713,39 @@ export function updateBossBattle(
 ) {
   if (playerState.hurtCooldown > 0) {
     playerState.hurtCooldown = Math.max(0, playerState.hurtCooldown - dt);
+  }
+
+  let needBarRefresh = false;
+  if (playerState.ghostHp < playerState.hp) {
+    playerState.ghostHp = playerState.hp;
+    needBarRefresh = true;
+  } else if (playerState.ghostHp > playerState.hp) {
+    playerState.ghostHp = Math.max(playerState.hp, playerState.ghostHp - playerState.maxHp * 0.42 * dt);
+    needBarRefresh = true;
+  }
+
+  if (bossState.ghostHp < bossState.hp) {
+    bossState.ghostHp = bossState.hp;
+    needBarRefresh = true;
+  } else if (bossState.ghostHp > bossState.hp) {
+    bossState.ghostHp = Math.max(bossState.hp, bossState.ghostHp - bossState.maxHp * 0.28 * dt);
+    needBarRefresh = true;
+  }
+
+  if (bossState.recentDamageTimer > 0) {
+    bossState.recentDamageTimer -= dt;
+    if (bossDmgEl) {
+      bossDmgEl.textContent = Math.round(bossState.recentDamage);
+      bossDmgEl.style.opacity = '1';
+    }
+    if (bossState.recentDamageTimer <= 0) {
+      bossState.recentDamage = 0;
+      if (bossDmgEl) bossDmgEl.style.opacity = '0';
+    }
+  }
+
+  if (needBarRefresh) {
+    updateHpUi();
   }
 
   lastSceneRef = scene;
@@ -2591,7 +2796,7 @@ export function updateBossBattle(
       bossState.wasCalibrated = true;
       bossState.reactionGraceTimer = 0;
       playHitSound(true);
-      showBossWarning('✅【基底對齊完成】藍線已與紫線同向 (B = A)！子彈直線破防！', '#38bdf8');
+      showBossWarning('✦【基底對齊完成】藍線已與紫線同向 (B = A)！子彈直線破防！', '#dfc17d');
     } else if (!strictlyCalibrated) {
       bossState.wasCalibrated = false;
     }
@@ -2604,7 +2809,7 @@ export function updateBossBattle(
           '#e879f9'
         );
       } else if (!strictlyCalibrated) {
-        showBossWarning(`⚠️ 緩衝結束！${bossState.currentHintText}`, '#fbbf24');
+        showBossWarning(`⚠️ 緩衝結束！${bossState.currentHintText}`, '#dfc17d');
       }
     } else if (!bossState.isDead) {
       bossState.stage2WarpTimer += dt;
@@ -2701,8 +2906,8 @@ export function updateBossBattle(
 
         if (stage3ChargeFillEl) stage3ChargeFillEl.style.width = `${pct.toFixed(1)}%`;
         if (stage3ChargeTextEl) {
-          stage3ChargeTextEl.textContent = `⚡ EIGENVECTOR STRIKE 蓄力中... (${bossState.stage3ChargeTime.toFixed(1)}s / ${STAGE3_CHARGE_DURATION.toFixed(1)}s)`;
-          stage3ChargeTextEl.style.color = pct > 75 ? '#fde047' : '#7dd3fc';
+          stage3ChargeTextEl.textContent = `✦ EIGENVECTOR STRIKE 蓄力中... (${bossState.stage3ChargeTime.toFixed(1)}s / ${STAGE3_CHARGE_DURATION.toFixed(1)}s)`;
+          stage3ChargeTextEl.style.color = pct > 75 ? '#fde047' : '#dfc17d';
         }
 
         if (stage3ChargeVisualGroup) {
@@ -2733,8 +2938,8 @@ export function updateBossBattle(
         if (stage3ChargeVisualGroup) stage3ChargeVisualGroup.visible = false;
         if (stage3ChargeFillEl) stage3ChargeFillEl.style.width = '0%';
         if (stage3ChargeTextEl) {
-          stage3ChargeTextEl.textContent = '⚡ 長按 [F] 蓄力 3 秒發動 Eigenvector Strike（左鍵普通射擊測試偏轉）';
-          stage3ChargeTextEl.style.color = '#fef3c7';
+          stage3ChargeTextEl.textContent = '✦ 長按 [F] 蓄力 3 秒發動 Eigenvector Strike（左鍵普通射擊測試偏轉）';
+          stage3ChargeTextEl.style.color = '#dfc17d';
         }
       }
     }
