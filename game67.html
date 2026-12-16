@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Matrix Slayer - 矩陣獵魔人 (巫師拜倫登場)</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="hud">
+    <div class="panel top-left">
+      <h1>MATRIX SLAYER</h1>
+      <p class="subtitle">線性代數 3D 動作專題 — 古代巨石遺跡</p>
+      <div class="controls">
+        <span><b>WASD</b> 移動 (正交基底)</span>
+        <span><b>滑鼠移動</b> 轉向視角</span>
+        <span><b>左鍵</b> 揮杖發射魔力彈 (單位向量)</span>
+        <span><b>Space</b> 空間閃現 (Dash)</span>
+      </div>
+    </div>
+
+    <div class="panel top-right">
+      <div class="stat-title">空間座標與渲染監控</div>
+      <div id="pos-display">位置: (0.0, 0.0, 0.0)</div>
+      <div id="zone-display">區域: 中央古代符文祭壇</div>
+      <div class="hint">Byron 3D 骨架模型已載入</div>
+    </div>
+  </div>
+
+  <div id="crosshair">+</div>
+
+  <!-- 引入 Three.js 核心、GLTFLoader 與 Meshopt 壓縮解碼器 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/meshoptimizer@0.20.0/meshopt_decoder.js"></script>
+  <script type="module" src="game.js"></script>
+</body>
+</html>
