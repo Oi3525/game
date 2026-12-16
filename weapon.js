@@ -119,7 +119,17 @@ export function shootBullet(scene, player, yaw, byronRig) {
     haloMat = sharedWarpedHaloMat;
   }
 
+  const speed = 46;
   const bulletGroup = new THREE.Group();
+  bulletGroup.userData = {
+    type: 'bullet',
+    isBullet: true,
+    vx: dirX * speed,
+    vz: dirZ * speed,
+    isWarped: isStage2Warped,
+    isCalibrated: isStage2Calibrated
+  };
+
   const coreMesh = new THREE.Mesh(sharedBulletGeo, coreMat);
   const haloMesh = new THREE.Mesh(sharedHaloGeo, haloMat);
   bulletGroup.add(coreMesh);
@@ -133,7 +143,6 @@ export function shootBullet(scene, player, yaw, byronRig) {
   );
   scene.add(bulletGroup);
 
-  const speed = 46;
   bullets.push({
     mesh: bulletGroup,
     coreMesh,
@@ -173,6 +182,14 @@ export function updateBullets(scene, minions, bossMonster, player, isRollInvinci
 
   for (let i = bullets.length - 1; i >= 0; i--) {
     const b = bullets[i];
+
+    // 若子彈已由 lolo.js 膠囊掃掠系統判定命中並消耗，直接從陣列清除
+    if (!b.mesh || (b.mesh.userData && b.mesh.userData._bulletConsumed)) {
+      if (b.mesh && b.mesh.parent) scene.remove(b.mesh);
+      bullets.splice(i, 1);
+      continue;
+    }
+
     b.mesh.position.x += b.vx * dt;
     b.mesh.position.z += b.vz * dt;
     b.life -= dt;
@@ -197,12 +214,13 @@ export function updateBullets(scene, minions, bossMonster, player, isRollInvinci
         hitSomething = true;
       }
 
-      // 1. 判定是否命中場上小怪（Lolo）
+      // 1. 判定是否命中場上非 Lolo 小怪（Lolo 小怪統一交由 lolo.js 掃掠系統判定傷害、擊退與音效）
       if (!hitSomething && minions && minions.length > 0) {
         for (let j = 0; j < minions.length; j++) {
           const m = minions[j];
           const mObj = m.mesh || m;
           if (!mObj || !mObj.position) continue;
+          if (mObj.userData && mObj.userData.type === 'lolo') continue;
 
           const dx = b.mesh.position.x - mObj.position.x;
           const dz = b.mesh.position.z - mObj.position.z;
